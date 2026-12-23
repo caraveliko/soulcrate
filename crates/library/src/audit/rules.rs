@@ -209,13 +209,45 @@ pub fn r06_duplicate_albums(albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
     hits
 }
 
-/// R08 instant: espacios basura en campos almacenados en BD (info).
+/// Espacio basura: inicial/final o doble espacio interior (spec §3 R08).
+fn has_bad_whitespace(s: &str) -> bool {
+    s != s.trim() || s.contains("  ")
+}
+
+/// R08 instant: espacios basura en los campos de texto almacenados en BD
+/// (info). El resto de campos los cubre el audit profundo (lote E).
 #[must_use]
-pub fn r08_whitespace_instant(
-    _tracks: &[AuditTrackRow],
-    _albums: &[AuditAlbumRow],
-) -> Vec<RuleHit> {
-    Vec::new()
+pub fn r08_whitespace_instant(tracks: &[AuditTrackRow], albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
+    let mut hits = Vec::new();
+    for t in tracks {
+        for (field, value) in [("title", &t.title), ("artist", &t.artist)] {
+            if has_bad_whitespace(value) {
+                hits.push(RuleHit {
+                    rule_id: "R08",
+                    severity: AuditSeverity::Info,
+                    entity_kind: EntityKind::Track,
+                    entity_id: t.id,
+                    observed: format!("{}:{}:{}", t.id, field, value),
+                    evidence: serde_json::json!({"field": field, "value": value}),
+                });
+            }
+        }
+    }
+    for a in albums {
+        for (field, value) in [("title", &a.title), ("album_artist", &a.album_artist)] {
+            if has_bad_whitespace(value) {
+                hits.push(RuleHit {
+                    rule_id: "R08",
+                    severity: AuditSeverity::Info,
+                    entity_kind: EntityKind::Album,
+                    entity_id: a.id,
+                    observed: format!("{}:{}:{}", a.id, field, value),
+                    evidence: serde_json::json!({"field": field, "value": value}),
+                });
+            }
+        }
+    }
+    hits
 }
 
 #[cfg(test)]
@@ -582,5 +614,61 @@ mod tests {
             ),
         ];
         assert_eq!(r06_duplicate_albums(&different), [] as [RuleHit; 0]);
+    }
+
+    #[test]
+    fn r08_instant_flags_leading_trailing_and_double_spaces() {
+        let album_id = Uuid::from_u128(40);
+        let tracks = vec![
+            track_row(album_id, 1, "  Titulo", "Portishead"),
+            track_row(album_id, 2, "Titulo  Doble", "Portishead"),
+            track_row(album_id, 3, "Titulo", "Portishead"),
+            track_row(album_id, 4, "Otro", "Portishead "),
+        ];
+        let albums = vec![album_row(
+            album_id,
+            "Portishead ",
+            "  Dummy",
+            Some(1994),
+            None,
+            None,
+            "/music/a",
+        )];
+        let hits = r08_whitespace_instant(&tracks, &albums);
+        // t1 title, t2 title, t4 artist, álbum title y album_artist.
+        assert_eq!(hits.len(), 5);
+        assert!(hits.iter().all(|h| h.rule_id == "R08"));
+        assert!(hits.iter().all(|h| h.severity == AuditSeverity::Info));
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.entity_kind == EntityKind::Track)
+                .count(),
+            3
+        );
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.entity_kind == EntityKind::Album)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn r08_instant_accepts_clean_values() {
+        let album_id = Uuid::from_u128(40);
+        let tracks = vec![
+            track_row(album_id, 1, "Mysterons", "Portishead"),
+            track_row(album_id, 2, "Sour Times", "Portishead"),
+        ];
+        let albums = vec![album_row(
+            album_id,
+            "Portishead",
+            "Dummy",
+            Some(1994),
+            None,
+            None,
+            "/music/a",
+        )];
+        assert_eq!(r08_whitespace_instant(&tracks, &albums), [] as [RuleHit; 0]);
     }
 }
