@@ -5,14 +5,28 @@
 use chrono::Utc;
 use pretty_assertions::assert_eq;
 use soulcrate_core::{
-    Album, AuditIssueFilter, IssueStatus, LibraryRepository, Tag, TagIssue, Track, normalize_key,
-    ports::AuditRepository,
+    Album, AuditIssueFilter, IssueStatus, LibraryRepository, MetadataStore, Tag, TagIssue, Track,
+    normalize_key, ports::AuditRepository,
 };
 use soulcrate_db::SqliteDb;
-use soulcrate_library::TagAudit;
+use soulcrate_library::{LoftyMetadataStore, MutationManager, TagAudit, TagEditorService};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// `TagAudit` con editor real (lote C: `TagAudit::new` recibe también el
+/// `TagEditorService`); este test solo ejercita `run_instant` (solo SQL).
+fn build_audit(db: &SqliteDb) -> TagAudit {
+    let metadata: Arc<dyn MetadataStore> = Arc::new(LoftyMetadataStore);
+    let backup_dir = std::env::temp_dir().join(format!("soulcrate-audit-test-{}", Uuid::new_v4()));
+    let mutations = Arc::new(MutationManager::new(
+        metadata.clone(),
+        Arc::new(db.clone()),
+        backup_dir,
+    ));
+    let editor = Arc::new(TagEditorService::new(metadata, mutations));
+    TagAudit::new(Arc::new(db.clone()), editor)
+}
 
 fn defect_album() -> Album {
     let now = Utc::now();
@@ -104,7 +118,7 @@ async fn run_instant_detects_dedupes_and_resolves() -> Result<(), Box<dyn std::e
     ];
     db.upsert_album(&album, &tracks, &[] as &[Tag]).await?;
 
-    let audit = TagAudit::new(Arc::new(db.clone()));
+    let audit = build_audit(&db);
 
     // 1) Primer run: encuentra las incidencias esperadas.
     let run = audit.run_instant().await?;
