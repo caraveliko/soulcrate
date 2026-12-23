@@ -57,16 +57,38 @@ pub fn r01_missing_identity(tracks: &[AuditTrackRow]) -> Vec<RuleHit> {
     hits
 }
 
-/// R02: año ausente en el álbum (warning).
+/// R02: año ausente en el álbum (warning). `year IS NULL AND release_date IS NULL`.
 #[must_use]
-pub fn r02_year_missing(_albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
-    Vec::new()
+pub fn r02_year_missing(albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
+    albums
+        .iter()
+        .filter(|a| a.year.is_none() && a.release_date.is_none())
+        .map(|a| RuleHit {
+            rule_id: "R02",
+            severity: AuditSeverity::Warning,
+            entity_kind: EntityKind::Album,
+            entity_id: a.id,
+            observed: a.id.to_string(),
+            evidence: serde_json::json!({"album": a.title, "root_path": a.root_path}),
+        })
+        .collect()
 }
 
-/// R03: carátula ausente en el álbum (warning).
+/// R03: carátula ausente en el álbum (warning). `cover_path IS NULL`.
 #[must_use]
-pub fn r03_cover_missing(_albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
-    Vec::new()
+pub fn r03_cover_missing(albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
+    albums
+        .iter()
+        .filter(|a| a.cover_path.is_none())
+        .map(|a| RuleHit {
+            rule_id: "R03",
+            severity: AuditSeverity::Warning,
+            entity_kind: EntityKind::Album,
+            entity_id: a.id,
+            observed: a.id.to_string(),
+            evidence: serde_json::json!({"album": a.title, "root_path": a.root_path}),
+        })
+        .collect()
 }
 
 /// R04: numeración rota por (álbum, disco) (warning).
@@ -117,6 +139,27 @@ mod tests {
         }
     }
 
+    pub(super) fn album_row(
+        id: Uuid,
+        artist: &str,
+        title: &str,
+        year: Option<i32>,
+        release_date: Option<&str>,
+        cover_path: Option<&str>,
+        root_path: &str,
+    ) -> AuditAlbumRow {
+        AuditAlbumRow {
+            id,
+            album_artist: artist.to_string(),
+            title: title.to_string(),
+            normalized_key: format!("{artist}::{title}").to_lowercase(),
+            year,
+            release_date: release_date.map(str::to_string),
+            cover_path: cover_path.map(str::to_string),
+            root_path: root_path.to_string(),
+        }
+    }
+
     #[test]
     fn r01_flags_placeholder_and_empty_identity() {
         let album_id = Uuid::from_u128(1);
@@ -155,5 +198,78 @@ mod tests {
         let hits = r01_missing_identity(&tracks);
         // 1 (title) + 2 (title+artist) + 2 (title+artist); "Track " sin dígitos no es placeholder.
         assert_eq!(hits.len(), 5);
+    }
+
+    #[test]
+    fn r02_flags_albums_without_year_or_release_date() {
+        let sin_fecha = Uuid::from_u128(1);
+        let con_year = Uuid::from_u128(2);
+        let con_release = Uuid::from_u128(3);
+        let albums = vec![
+            album_row(
+                sin_fecha,
+                "Portishead",
+                "Dummy",
+                None,
+                None,
+                None,
+                "/music/a",
+            ),
+            album_row(
+                con_year,
+                "Björk",
+                "Homogenic",
+                Some(1997),
+                None,
+                None,
+                "/music/b",
+            ),
+            album_row(
+                con_release,
+                "Massive Attack",
+                "Mezzanine",
+                None,
+                Some("1998-04-20"),
+                None,
+                "/music/c",
+            ),
+        ];
+        let hits = r02_year_missing(&albums);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity_id, sin_fecha);
+        assert_eq!(hits[0].rule_id, "R02");
+        assert_eq!(hits[0].severity, AuditSeverity::Warning);
+        assert_eq!(hits[0].entity_kind, EntityKind::Album);
+    }
+
+    #[test]
+    fn r03_flags_albums_without_cover() {
+        let sin_cover = Uuid::from_u128(1);
+        let con_cover = Uuid::from_u128(2);
+        let albums = vec![
+            album_row(
+                sin_cover,
+                "Portishead",
+                "Dummy",
+                Some(1994),
+                None,
+                None,
+                "/music/a",
+            ),
+            album_row(
+                con_cover,
+                "Björk",
+                "Homogenic",
+                Some(1997),
+                None,
+                Some("/music/b/cover.jpg"),
+                "/music/b",
+            ),
+        ];
+        let hits = r03_cover_missing(&albums);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity_id, sin_cover);
+        assert_eq!(hits[0].rule_id, "R03");
+        assert_eq!(hits[0].severity, AuditSeverity::Warning);
     }
 }
