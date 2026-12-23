@@ -4,7 +4,9 @@
 //! deduplica incidencias por huella xxh3 y resuelve las `open` stale cuya
 //! huella ya no aparece en el run. `propose_fix` fusiona los fixers
 //! mecánicos (lote C) con precedencia y `preview_fix` muestra el diff
-//! resultante; ambos son de solo lectura (el apply llega en el lote D).
+//! resultante; ambos son de solo lectura. `apply_fix` (lote D) crea el plan
+//! definitivo, lo aplica con verificación de re-lectura y resuelve las
+//! incidencias solo si el informe no tiene errores.
 
 pub mod deep;
 pub mod fixers;
@@ -13,8 +15,9 @@ pub mod rules;
 use crate::tag_editor::TagEditorService;
 use chrono::Utc;
 use soulcrate_core::{
-    AuditMode, AuditRun, AuditSeverity, AuditTrackRow, BatchTagPatch, BatchTagPreview, CoreError,
-    CoreResult, EntityKind, IssueStatus, TagIssue, ports::AuditRepository,
+    AuditMode, AuditRun, AuditSeverity, AuditTrackRow, BatchTagApplyReport, BatchTagPatch,
+    BatchTagPreview, CoreError, CoreResult, EntityKind, IssueStatus, TagIssue,
+    ports::AuditRepository,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -220,8 +223,8 @@ impl TagAudit {
     }
 
     /// Preview de solo lectura de una propuesta: diff campo a campo por
-    /// fichero. No exige write-mode ni toca los ficheros (el apply llega en
-    /// el lote D). Cada fichero genera su propio plan de preview; el
+    /// fichero. No exige write-mode ni toca los ficheros (para aplicar usa
+    /// `apply_fix`). Cada fichero genera su propio plan de preview; el
     /// `plan_id` devuelto es el del primero (informativo — el plan
     /// definitivo se crea en el apply vía `plan_per_file_patches`).
     pub async fn preview_fix(&self, proposal_id: Uuid) -> CoreResult<BatchTagPreview> {
@@ -253,6 +256,33 @@ impl TagAudit {
             file_count,
             items,
         })
+    }
+
+    /// Aplica una propuesta tras la revisión (flujo sagrado, spec §4.2):
+    /// crea el plan definitivo por fichero, lo aplica con verificación de
+    /// re-lectura (lote D2) y resuelve las incidencias de la propuesta SOLO
+    /// si el informe no tiene errores. Requiere write-mode y permiso de
+    /// escritura de la raíz; en caso contrario devuelve
+    /// `CoreError::PolicyViolation` sin tocar nada. Los backups quedan en el
+    /// directorio del host y el undo del lote sigue disponible.
+    pub async fn apply_fix(&self, proposal_id: Uuid) -> CoreResult<BatchTagApplyReport> {
+        let (issue_ids, patches_json) = self.repo.load_proposal(proposal_id).await?;
+        let patches: Vec<(PathBuf, BTreeMap<String, String>)> = serde_json::from_str(&patches_json)
+            .map_err(|e| CoreError::InvalidInput(format!("propuesta inválida: {e}")))?;
+        if patches.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "la propuesta no contiene ninguna corrección aplicable".to_string(),
+            ));
+        }
+        let created = self
+            .tag_editor
+            .plan_per_file_patches("tag_health", "Corrección de salud de tags", &patches, None)
+            .await?;
+        let report = self.tag_editor.apply_patch(created.plan_id, None).await?;
+        if report.errors.is_empty() {
+            self.repo.resolve_issues(&issue_ids).await?;
+        }
+        Ok(report)
     }
 
     /// Lee los ficheros objetivo (una sola inspección) y propone el valor
