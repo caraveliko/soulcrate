@@ -95,6 +95,28 @@ pub fn fix_whitespace(s: &str) -> Option<String> {
     }
 }
 
+/// Extrae el número de pista inicial del nombre de fichero:
+/// `01 - Title.flac`, `1. Title.mp3`, `02_Title.m4a`, `3 Title.flac`.
+///
+/// Devuelve `None` si es ambiguo: sin dígitos iniciales, más de 3 dígitos
+/// (p. ej. un año), sin separador tras los dígitos, o valor 0.
+#[must_use]
+pub fn parse_track_number(file_name: &str) -> Option<u32> {
+    let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
+    let digits: String = stem.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() || digits.len() > 3 {
+        return None;
+    }
+    let rest = &stem[digits.len()..];
+    // Separadores aceptados tras los dígitos (' ' y '-' cubren " - ";
+    // '.' cubre ". ").
+    let sep_ok = rest.starts_with([' ', '_', '-', '.']);
+    if !sep_ok {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
 /// Composición para un campo de texto: primero mojibake, luego espacios
 /// (precedencia del spec §4.3: mojibake > espacios). Devuelve `None` si el
 /// valor ya está limpio.
@@ -112,7 +134,29 @@ pub fn fix_text(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fix_mojibake, fix_text, fix_whitespace};
+    use super::{fix_mojibake, fix_text, fix_whitespace, parse_track_number};
+
+    #[test]
+    fn parses_leading_track_number_from_file_name() {
+        assert_eq!(parse_track_number("01 - Song.flac"), Some(1));
+        assert_eq!(parse_track_number("1. Song.mp3"), Some(1));
+        assert_eq!(parse_track_number("02_Song.m4a"), Some(2));
+        assert_eq!(parse_track_number("3 Title.flac"), Some(3));
+        assert_eq!(parse_track_number("07-Song.flac"), Some(7));
+        assert_eq!(parse_track_number("123 - X.flac"), Some(123));
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_absent_numbers() {
+        assert_eq!(parse_track_number("Song.flac"), None);
+        // Más de 3 dígitos iniciales (p. ej. un año) → ambiguo.
+        assert_eq!(parse_track_number("1234 - X.flac"), None);
+        // El cero no es un número de pista válido.
+        assert_eq!(parse_track_number("00 - X.flac"), None);
+        // Sin separador tras los dígitos → ambiguo ("01Song").
+        assert_eq!(parse_track_number("01Song.flac"), None);
+        assert_eq!(parse_track_number(""), None);
+    }
 
     #[test]
     fn mojibake_decodes_utf8_read_as_latin1() {
