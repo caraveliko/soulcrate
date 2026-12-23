@@ -15,6 +15,29 @@ use super::io::{
 };
 use super::{MutationApplyOutcome, MutationManager};
 
+/// Compara los campos pretendidos con lo realmente leído tras escribir
+/// (verificación de re-lectura, spec §4.2). Devuelve descripciones de
+/// mismatch (vacío = todo correcto). El editor lee y escribe claves
+/// canónicas (TITLE, ARTIST, DATE…): la comparación usa las mismas claves,
+/// sin normalizar.
+#[must_use]
+pub(crate) fn verify_written_fields(
+    path: &str,
+    expected: &std::collections::BTreeMap<String, String>,
+    actual: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    for (field, value) in expected {
+        let got = actual.get(field).map(|v| v.join("; "));
+        if got.as_deref() != Some(value.as_str()) {
+            mismatches.push(format!(
+                "{path}: campo '{field}' esperaba '{value}', leído '{got:?}'"
+            ));
+        }
+    }
+    mismatches
+}
+
 impl MutationManager {
     #[allow(clippy::too_many_lines)]
     pub async fn create_plan(
@@ -584,5 +607,87 @@ impl MutationManager {
             }
         }
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_written_fields;
+    use std::collections::BTreeMap;
+
+    fn expected(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    fn actual(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                (
+                    (*k).to_string(),
+                    v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn valores_iguales_sin_mismatch() {
+        let mismatches = verify_written_fields(
+            "/m/a.flac",
+            &expected(&[("TITLE", "Dirty Title"), ("GENRE", "Rock")]),
+            &actual(&[("TITLE", &["Dirty Title"]), ("GENRE", &["Rock"])]),
+        );
+        assert_eq!(mismatches, [] as [String; 0]);
+    }
+
+    #[test]
+    fn valor_distinto_produce_un_mismatch() {
+        let mismatches = verify_written_fields(
+            "/m/a.flac",
+            &expected(&[("TITLE", "Dirty Title")]),
+            &actual(&[("TITLE", &["VALOR CORRUPTO"])]),
+        );
+        assert_eq!(mismatches.len(), 1);
+        assert!(mismatches[0].contains("/m/a.flac"));
+        assert!(mismatches[0].contains("TITLE"));
+        assert!(mismatches[0].contains("VALOR CORRUPTO"));
+    }
+
+    #[test]
+    fn campo_ausente_produce_mismatch() {
+        let mismatches = verify_written_fields(
+            "/m/a.flac",
+            &expected(&[("TITLE", "X")]),
+            &actual(&[("ARTIST", &["X"])]),
+        );
+        assert_eq!(mismatches.len(), 1);
+        assert!(mismatches[0].contains("TITLE"));
+    }
+
+    #[test]
+    fn campo_extra_no_produce_mismatch() {
+        // Solo se verifican los campos pretendidos; otros tags presentes en el
+        // fichero no cuentan.
+        let mismatches = verify_written_fields(
+            "/m/a.flac",
+            &expected(&[("TITLE", "X")]),
+            &actual(&[("TITLE", &["X"]), ("ARTIST", &["Y"])]),
+        );
+        assert_eq!(mismatches, [] as [String; 0]);
+    }
+
+    #[test]
+    fn valores_multiples_se_comparan_unidos() {
+        // Misma convención que el preview (tag_editor.rs): join("; ").
+        let mismatches = verify_written_fields(
+            "/m/a.flac",
+            &expected(&[("GENRE", "Rock; Pop")]),
+            &actual(&[("GENRE", &["Rock", "Pop"])]),
+        );
+        assert_eq!(mismatches, [] as [String; 0]);
     }
 }
