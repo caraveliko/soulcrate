@@ -6,8 +6,8 @@
 use chrono::Utc;
 use pretty_assertions::assert_eq;
 use soulcrate_core::{
-    Album, AuditIssueFilter, AuditSeverity, CoreError, EntityKind, IssueStatus, LibraryRepository,
-    MetadataStore, Tag, TagIssue, Track, normalize_key, ports::AuditRepository,
+    Album, AuditIssueFilter, AuditSeverity, CoreError, EntityKind, EventBus, IssueStatus,
+    LibraryRepository, MetadataStore, Tag, TagIssue, Track, normalize_key, ports::AuditRepository,
 };
 use soulcrate_db::SqliteDb;
 use soulcrate_library::{LoftyMetadataStore, MutationManager, TagAudit, TagEditorService};
@@ -45,8 +45,13 @@ fn build_audit(db: &SqliteDb) -> TagAudit {
         Arc::new(db.clone()),
         backup_dir,
     ));
-    let editor = Arc::new(TagEditorService::new(metadata, mutations));
-    TagAudit::new(Arc::new(db.clone()), editor)
+    let editor = Arc::new(TagEditorService::new(metadata.clone(), mutations));
+    TagAudit::new(
+        Arc::new(db.clone()),
+        editor,
+        metadata,
+        Arc::new(EventBus::new(64)),
+    )
 }
 
 fn clean_album(root: &str) -> Album {

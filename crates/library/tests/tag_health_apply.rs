@@ -6,9 +6,9 @@
 use chrono::Utc;
 use pretty_assertions::assert_eq;
 use soulcrate_core::{
-    Album, AudioFileMetadata, AuditIssueFilter, CoreError, CoreResult, EditableTags, IssueStatus,
-    LibraryRepository, LibraryWriteMode, MetadataStore, Tag, TagIssue, Track, normalize_key,
-    ports::AuditRepository,
+    Album, AudioFileMetadata, AuditIssueFilter, CoreError, CoreResult, EditableTags, EventBus,
+    IssueStatus, LibraryRepository, LibraryWriteMode, MetadataStore, Tag, TagIssue, Track,
+    normalize_key, ports::AuditRepository,
 };
 use soulcrate_db::SqliteDb;
 use soulcrate_library::{LoftyMetadataStore, MutationManager, TagAudit, TagEditorService};
@@ -56,8 +56,13 @@ fn build_audit_readonly(db: &SqliteDb) -> TagAudit {
         Arc::new(db.clone()),
         backup_dir,
     ));
-    let editor = Arc::new(TagEditorService::new(metadata, mutations));
-    TagAudit::new(Arc::new(db.clone()), editor)
+    let editor = Arc::new(TagEditorService::new(metadata.clone(), mutations));
+    TagAudit::new(
+        Arc::new(db.clone()),
+        editor,
+        metadata,
+        Arc::new(EventBus::new(64)),
+    )
 }
 
 /// `TagAudit` con escritura desbloqueada; devuelve también el directorio de
@@ -75,8 +80,16 @@ async fn build_audit_writable(
     mutations
         .set_write_mode(LibraryWriteMode::ApprovalRequired)
         .await?;
-    let editor = Arc::new(TagEditorService::new(metadata, mutations));
-    Ok((TagAudit::new(Arc::new(db.clone()), editor), backup_dir))
+    let editor = Arc::new(TagEditorService::new(metadata.clone(), mutations));
+    Ok((
+        TagAudit::new(
+            Arc::new(db.clone()),
+            editor,
+            metadata,
+            Arc::new(EventBus::new(64)),
+        ),
+        backup_dir,
+    ))
 }
 
 /// Decorador de test: delega en el store real pero, tras la primera escritura

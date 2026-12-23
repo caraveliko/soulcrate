@@ -2,10 +2,13 @@
 //!
 //! `run_instant` evalúa reglas puras sobre filas SQL (cero I/O de ficheros),
 //! deduplica incidencias por huella xxh3 y resuelve las `open` stale cuya
-//! huella ya no aparece en el run. `propose_fix` fusiona los fixers
-//! mecánicos (lote C) con precedencia y `preview_fix` muestra el diff
-//! resultante; ambos son de solo lectura. `apply_fix` (lote D) crea el plan
-//! definitivo, lo aplica con verificación de re-lectura y resuelve las
+//! huella ya no aparece en el run. `run_deep` (lote E) lee los ficheros por
+//! lotes ordenados por id: incremental, pausable con `CancellationToken`,
+//! reanudable desde el cursor persistido en `audit_runs.cursor_json` y con
+//! errores por fichero coleccionados (nunca abortan). `propose_fix` fusiona
+//! los fixers mecánicos (lote C) con precedencia y `preview_fix` muestra el
+//! diff resultante; ambos son de solo lectura. `apply_fix` (lote D) crea el
+//! plan definitivo, lo aplica con verificación de re-lectura y resuelve las
 //! incidencias solo si el informe no tiene errores.
 
 pub mod deep;
@@ -15,17 +18,21 @@ pub mod rules;
 use crate::tag_editor::TagEditorService;
 use chrono::Utc;
 use soulcrate_core::{
-    AuditMode, AuditRun, AuditSeverity, AuditTrackRow, BatchTagApplyReport, BatchTagPatch,
-    BatchTagPreview, CoreError, CoreResult, EntityKind, IssueStatus, TagIssue,
-    ports::AuditRepository,
+    AppEvent, AuditDeepCursor, AuditMode, AuditRun, AuditSeverity, AuditTrackRow,
+    BatchTagApplyReport, BatchTagPatch, BatchTagPreview, CoreError, CoreResult, EntityKind,
+    EventBus, IssueStatus, MetadataStore, TagIssue, TrackTagRecord, ports::AuditRepository,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Reglas evaluadas por `run_instant` (dedup y stale-resolution por regla).
 const INSTANT_RULES: [&str; 7] = ["R01", "R02", "R03", "R04", "R05", "R06", "R08"];
+
+/// Reglas evaluadas por `run_deep` (stale-resolution al completar el run).
+const DEEP_RULES: [&str; 2] = ["R07", "R09"];
 
 /// Prioridades de fusión (spec §4.3): gana el número menor. Texto
 /// (mojibake + espacios, compuestos en `fixers::fix_text`) > numeración.
@@ -65,17 +72,98 @@ pub fn fingerprint(hit: &RuleHit) -> String {
     format!("{:016x}", xxhash_rust::xxh3::xxh3_64(canonical.as_bytes()))
 }
 
-/// Motor de auditoría: reglas instantáneas + persistencia vía `AuditRepository`
-/// + propuestas de corrección mecánica vía `TagEditorService`.
+/// Convierte un hit crudo en incidencia persistible (dedup por huella).
+fn issue_from_hit(hit: &RuleHit) -> TagIssue {
+    TagIssue {
+        id: Uuid::new_v4(),
+        fingerprint: fingerprint(hit),
+        rule_id: hit.rule_id.to_string(),
+        severity: hit.severity,
+        entity_kind: hit.entity_kind,
+        entity_id: hit.entity_id,
+        evidence_json: hit.evidence.to_string(),
+        status: IssueStatus::Open,
+        ignore_reason: None,
+        detected_at: Utc::now(),
+        resolved_at: None,
+    }
+}
+
+/// Sincroniza los contadores del run con el estado (`files_read`,
+/// `issues_found`, `errors_json`).
+fn sync_run_counters(run: &mut AuditRun, st: &DeepState) -> CoreResult<()> {
+    run.files_read = i64::try_from(st.processed_run).unwrap_or(i64::MAX);
+    run.issues_found = st.new_issues;
+    run.errors_json = serde_json::to_string(&st.errors)
+        .map_err(|e| CoreError::Internal(format!("serializar errores del audit: {e}")))?;
+    Ok(())
+}
+
+/// JSON del cursor parcial para `audit_runs.cursor_json`. `None` si aún no se
+/// procesó ninguna pista (no hay nada que reanudar).
+fn deep_cursor_json(run_id: Uuid, st: &DeepState) -> CoreResult<Option<String>> {
+    let Some(last_track_id) = st.last_track_id else {
+        return Ok(None);
+    };
+    let cursor = AuditDeepCursor {
+        run_id,
+        last_track_id,
+        processed: st.processed_chain,
+        errors: st.errors.clone(),
+    };
+    serde_json::to_string(&cursor)
+        .map(Some)
+        .map_err(|e| CoreError::Internal(format!("serializar cursor del audit: {e}")))
+}
+
+/// Estado mutable de un run profundo: cursor, contadores y hits del run.
+#[derive(Default)]
+struct DeepState {
+    /// Última pista procesada (cursor de paginación por `id`).
+    last_track_id: Option<Uuid>,
+    /// Pistas procesadas en ESTE run (→ `AuditRun.files_read`).
+    processed_run: u64,
+    /// Pistas procesadas acumulativas de la cadena pausa/reanudación
+    /// (→ `AuditProgress.processed` y `AuditDeepCursor.processed`).
+    processed_chain: u64,
+    /// Errores por fichero acumulativos de la cadena (→ `errors_json`).
+    errors: Vec<String>,
+    /// Incidencias nuevas de este run (→ `AuditRun.issues_found`).
+    new_issues: i64,
+    /// Hits de este run: huellas vivas para la stale-resolution.
+    hits: Vec<RuleHit>,
+    /// Pistas leídas con éxito en este run: universo de la stale-resolution
+    /// (las ilegibles conservan sus incidencias previas).
+    scanned: BTreeSet<Uuid>,
+    /// El run terminó por cancelación (pausa) en vez de completar el recorrido.
+    paused: bool,
+}
+
+/// Motor de auditoría: reglas instantáneas + profundas, persistencia vía
+/// `AuditRepository`, propuestas de corrección mecánica vía
+/// `TagEditorService`, lectura de ficheros vía `MetadataStore` y progreso vía
+/// `EventBus`.
 pub struct TagAudit {
     repo: Arc<dyn AuditRepository>,
     tag_editor: Arc<TagEditorService>,
+    metadata: Arc<dyn MetadataStore>,
+    events: Arc<EventBus>,
 }
 
 impl TagAudit {
     #[must_use]
-    pub fn new(repo: Arc<dyn AuditRepository>, tag_editor: Arc<TagEditorService>) -> Self {
-        Self { repo, tag_editor }
+    pub fn new(
+        repo: Arc<dyn AuditRepository>,
+        tag_editor: Arc<TagEditorService>,
+        metadata: Arc<dyn MetadataStore>,
+        events: Arc<EventBus>,
+    ) -> Self {
+        Self {
+            repo,
+            tag_editor,
+            metadata,
+            events,
+        }
     }
 
     /// Audit instantáneo: solo SQL sobre lo que el escáner ya almacenó
@@ -107,20 +195,7 @@ impl TagAudit {
 
         let mut new_count = 0i64;
         for hit in &hits {
-            let issue = TagIssue {
-                id: Uuid::new_v4(),
-                fingerprint: fingerprint(hit),
-                rule_id: hit.rule_id.to_string(),
-                severity: hit.severity,
-                entity_kind: hit.entity_kind,
-                entity_id: hit.entity_id,
-                evidence_json: hit.evidence.to_string(),
-                status: IssueStatus::Open,
-                ignore_reason: None,
-                detected_at: Utc::now(),
-                resolved_at: None,
-            };
-            if self.repo.upsert_issue(&issue).await? {
+            if self.repo.upsert_issue(&issue_from_hit(hit)).await? {
                 new_count += 1;
             }
         }
@@ -149,6 +224,230 @@ impl TagAudit {
         run.finished_at = Some(Utc::now());
         self.repo.update_audit_run(&run).await?;
         Ok(run)
+    }
+
+    /// Audit profundo (spec §2.2): lee los ficheros y aplica las reglas deep
+    /// (`deep::deep_hits`: R07 duración, R09 mojibake/espacios).
+    ///
+    /// - **Incremental:** lotes de `batch_size` pistas ordenadas por `id`, con
+    ///   filtro opcional por raíz (la propia o descendientes).
+    /// - **Pausable:** chequea `cancel` entre lotes Y entre ficheros del lote;
+    ///   al cancelar persiste el cursor parcial y cierra el run (pausar no es
+    ///   un error).
+    /// - **Reanudable:** con `cursor` `None` lee `latest_deep_cursor()`; la
+    ///   reanudación crea un run NUEVO que continúa la cadena (`processed` y
+    ///   `errors` acumulativos). Un cursor ilegible (p. ej. de una versión
+    ///   anterior) se ignora con un warn y se empieza de cero.
+    /// - **Tolerante a errores:** los errores por fichero se coleccionan en
+    ///   `errors_json` y nunca abortan el run (spec §6); el cursor avanza
+    ///   también tras un fichero ilegible para no atascar la reanudación.
+    ///
+    /// Emite `AppEvent::AuditProgress` al final de cada lote, en la pausa y al
+    /// terminar. Al completar limpia el cursor (el siguiente run profundo
+    /// empieza una pasada completa nueva) y resuelve las incidencias deep
+    /// stale sobre el universo de pistas leídas en este run.
+    pub async fn run_deep(
+        &self,
+        root_path: Option<&str>,
+        cursor: Option<AuditDeepCursor>,
+        cancel: CancellationToken,
+        batch_size: u32,
+    ) -> CoreResult<AuditRun> {
+        let batch_size = batch_size.max(1);
+        let resume = match cursor {
+            Some(c) => Some(c),
+            None => self.resume_cursor().await?,
+        };
+        let mut st = DeepState::default();
+        if let Some(resume) = resume {
+            st.last_track_id = Some(resume.last_track_id);
+            st.processed_chain = resume.processed;
+            st.errors = resume.errors;
+        }
+
+        let mut run = AuditRun {
+            id: Uuid::new_v4(),
+            mode: AuditMode::Deep,
+            started_at: Utc::now(),
+            finished_at: None,
+            cursor_json: None,
+            files_read: 0,
+            errors_json: "[]".to_string(),
+            issues_found: 0,
+        };
+        self.repo.create_audit_run(&run).await?;
+        let total = self.repo.count_audit_track_rows(root_path).await?.max(0);
+
+        let page_len = usize::try_from(batch_size).unwrap_or(usize::MAX);
+        loop {
+            if cancel.is_cancelled() {
+                st.paused = true;
+                break;
+            }
+            let page = self
+                .repo
+                .audit_track_rows_page(root_path, st.last_track_id, batch_size)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            self.scan_page(&page, &cancel, &mut st).await?;
+            self.persist_deep_progress(&mut run, &st, total).await?;
+            if st.paused || page.len() < page_len {
+                break;
+            }
+        }
+
+        self.finish_deep(&mut run, &st, total).await?;
+        Ok(run)
+    }
+
+    /// Cursor de reanudación desde el repositorio (último run deep pausado
+    /// con cursor). El JSON inválido se ignora con un warn (se empieza de cero).
+    async fn resume_cursor(&self) -> CoreResult<Option<AuditDeepCursor>> {
+        let Some(json) = self.repo.latest_deep_cursor().await? else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<AuditDeepCursor>(&json) {
+            Ok(cursor) => Ok(Some(cursor)),
+            Err(e) => {
+                tracing::warn!("cursor de audit profundo ilegible, se empieza de cero: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Procesa un lote: lectura por fichero + reglas deep + upsert con dedup
+    /// por huella. Chequea `cancel` entre ficheros (pausa a mitad de lote).
+    async fn scan_page(
+        &self,
+        page: &[AuditTrackRow],
+        cancel: &CancellationToken,
+        st: &mut DeepState,
+    ) -> CoreResult<()> {
+        for row in page {
+            if cancel.is_cancelled() {
+                st.paused = true;
+                return Ok(());
+            }
+            match self.read_file_record(row) {
+                Ok(rec) => {
+                    st.scanned.insert(row.id);
+                    let hits = deep::deep_hits(row, &rec);
+                    for hit in &hits {
+                        if self.repo.upsert_issue(&issue_from_hit(hit)).await? {
+                            st.new_issues += 1;
+                        }
+                    }
+                    st.hits.extend(hits);
+                }
+                Err(e) => {
+                    st.errors.push(format!("{}: {e}", row.file_path));
+                }
+            }
+            st.last_track_id = Some(row.id);
+            st.processed_run += 1;
+            st.processed_chain += 1;
+        }
+        Ok(())
+    }
+
+    /// Lee un fichero como `TrackTagRecord` (metadatos + extended tags), la
+    /// misma forma que usa `TagEditorService::inspect_files` por fichero.
+    fn read_file_record(&self, row: &AuditTrackRow) -> CoreResult<TrackTagRecord> {
+        let path = Path::new(&row.file_path);
+        let metadata = self.metadata.read_track_metadata(path)?;
+        let extended_tags = self.metadata.read_extended_tags(path)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        Ok(TrackTagRecord {
+            file_path: path.to_path_buf(),
+            file_name,
+            metadata,
+            extended_tags,
+        })
+    }
+
+    /// Persiste el estado parcial del run (contadores, errores, cursor) y
+    /// emite el evento de progreso. Se llama al final de cada lote.
+    async fn persist_deep_progress(
+        &self,
+        run: &mut AuditRun,
+        st: &DeepState,
+        total: i64,
+    ) -> CoreResult<()> {
+        sync_run_counters(run, st)?;
+        run.cursor_json = deep_cursor_json(run.id, st)?;
+        self.repo.update_audit_run(run).await?;
+        self.publish_progress(run.id, st, total);
+        Ok(())
+    }
+
+    /// Cierra el run: en pausa persiste el cursor parcial; al completar limpia
+    /// el cursor y resuelve las incidencias deep stale. Siempre marca
+    /// `finished_at` y emite el evento final.
+    async fn finish_deep(&self, run: &mut AuditRun, st: &DeepState, total: i64) -> CoreResult<()> {
+        if st.paused {
+            sync_run_counters(run, st)?;
+            run.cursor_json = deep_cursor_json(run.id, st)?;
+        } else {
+            self.resolve_deep_stale(st).await?;
+            sync_run_counters(run, st)?;
+            // Completado: el cursor se limpia para que el siguiente run
+            // profundo empiece una pasada completa nueva.
+            run.cursor_json = None;
+        }
+        run.finished_at = Some(Utc::now());
+        self.repo.update_audit_run(run).await?;
+        self.publish_progress(run.id, st, total);
+        Ok(())
+    }
+
+    /// Stale-resolution deep (solo con el run completado): de las incidencias
+    /// `open` de cada regla deep, resuelve las cuya entidad fue leída en ESTE
+    /// run y cuya huella ya no aparece entre los hits. Restringir el universo
+    /// a `st.scanned` hace seguros los runs parciales por raíz y las
+    /// reanudaciones a mitad de cadena; los ficheros ilegibles tampoco pierden
+    /// sus incidencias.
+    async fn resolve_deep_stale(&self, st: &DeepState) -> CoreResult<()> {
+        for rule_id in DEEP_RULES {
+            let live: BTreeSet<String> = st
+                .hits
+                .iter()
+                .filter(|h| h.rule_id == rule_id)
+                .map(fingerprint)
+                .collect();
+            let open = self.repo.open_fingerprints(rule_id).await?;
+            if open.is_empty() {
+                continue;
+            }
+            let ids: Vec<Uuid> = open.iter().map(|(id, _)| *id).collect();
+            let stale: Vec<Uuid> = self
+                .repo
+                .get_issues(&ids)
+                .await?
+                .into_iter()
+                .filter(|i| st.scanned.contains(&i.entity_id) && !live.contains(&i.fingerprint))
+                .map(|i| i.id)
+                .collect();
+            if !stale.is_empty() {
+                self.repo.resolve_issues(&stale).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Emite `AuditProgress` (best-effort: el bus descarta sin suscriptores).
+    fn publish_progress(&self, run_id: Uuid, st: &DeepState, total: i64) {
+        self.events.publish(AppEvent::AuditProgress {
+            run_id,
+            processed: usize::try_from(st.processed_chain).unwrap_or(usize::MAX),
+            total: usize::try_from(total).unwrap_or(usize::MAX),
+            issues_found: usize::try_from(st.new_issues.max(0)).unwrap_or(usize::MAX),
+        });
     }
 
     /// Genera una propuesta de corrección mecánica para las incidencias
