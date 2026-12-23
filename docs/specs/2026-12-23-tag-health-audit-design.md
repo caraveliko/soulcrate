@@ -56,6 +56,15 @@ CREATE TABLE tag_issues (
 CREATE INDEX idx_tag_issues_status_severity ON tag_issues(status, severity);
 CREATE INDEX idx_tag_issues_entity ON tag_issues(entity_kind, entity_id);
 
+-- Refinamiento de planificación (23-dic-2026): el flujo propose_fix → preview_fix
+-- → apply_fix necesita persistir la propuesta entre comandos Tauri.
+CREATE TABLE tag_proposals (
+    id            TEXT PRIMARY KEY NOT NULL,
+    created_at    TEXT NOT NULL,
+    issue_ids_json TEXT NOT NULL,                      -- incidencias que la originan
+    patches_json  TEXT NOT NULL                       -- [(file_path, {field: value})] fusionado
+);
+
 CREATE TABLE audit_runs (
     id           TEXT PRIMARY KEY NOT NULL,
     mode         TEXT NOT NULL CHECK (mode IN ('instant','deep')),
