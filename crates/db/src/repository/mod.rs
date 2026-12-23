@@ -1,3 +1,4 @@
+mod audit_repo;
 mod downloads;
 mod helpers;
 mod library_repo;
