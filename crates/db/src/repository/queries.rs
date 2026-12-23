@@ -2,10 +2,10 @@ use crate::pool::SqliteDb;
 use chrono::Utc;
 use soulcrate_core::{
     Album, AlbumPage, AlbumQuery, ArtistPage, ArtistQuery, ArtistSortField, ArtistSummary,
-    CoreResult, DashboardDecade, DashboardTopTrack,
-    DuplicateAlbumGroup, FacetCount, FileHealthIssue, FormatCount, HealthAlbumRef,
-    IncompleteAlbumInfo, LibraryDashboard, LibraryFacets, LibraryHealthReport, LossyDuplicateGroup,
-    Tag, TagKind, TrackListItem, TrackPage, TrackQuery, YearCount,
+    CoreResult, DashboardDecade, DashboardTopTrack, DuplicateAlbumGroup, FacetCount,
+    FileHealthIssue, FormatCount, HealthAlbumRef, IncompleteAlbumInfo, LibraryDashboard,
+    LibraryFacets, LibraryHealthReport, LossyDuplicateGroup, Tag, TagKind, TrackListItem,
+    TrackPage, TrackQuery, YearCount,
 };
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
@@ -132,6 +132,7 @@ impl SqliteDb {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn list_artists_page(&self, query: &ArtistQuery) -> CoreResult<ArtistPage> {
         let limit = query.limit.clamp(1, 500);
         let mut clauses = vec![
@@ -147,7 +148,10 @@ impl SqliteDb {
             .filter(|s| !s.is_empty())
         {
             binds.push(SqlBind::Text(format!("%{search}%")));
-            clauses.push(format!("a.album_artist LIKE ?{} COLLATE NOCASE", binds.len()));
+            clauses.push(format!(
+                "a.album_artist LIKE ?{} COLLATE NOCASE",
+                binds.len()
+            ));
         }
         if let Some(genre) = query
             .genre
