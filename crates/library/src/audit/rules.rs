@@ -5,12 +5,56 @@
 //! implementación real en las tareas B2–B7.
 
 use super::RuleHit;
-use soulcrate_core::{AuditAlbumRow, AuditTrackRow};
+use soulcrate_core::{AuditAlbumRow, AuditSeverity, AuditTrackRow, EntityKind};
+
+/// Placeholders de identidad reconocidos (spec §3 R01, case-insensitive).
+const PLACEHOLDERS: &[&str] = &[
+    "unknown artist",
+    "unknown album",
+    "untitled",
+    "no title",
+    "artista desconocido",
+    "desconocido",
+];
+
+fn is_placeholder(value: &str) -> bool {
+    let v = value.trim().to_lowercase();
+    if v.is_empty() {
+        return true;
+    }
+    if PLACEHOLDERS.contains(&v.as_str()) {
+        return true;
+    }
+    // "track 01", "track 1", "Track 12"
+    if let Some(rest) = v.strip_prefix("track ") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
 
 /// R01: identidad ausente o placeholder (critical).
 #[must_use]
-pub fn r01_missing_identity(_tracks: &[AuditTrackRow]) -> Vec<RuleHit> {
-    Vec::new()
+pub fn r01_missing_identity(tracks: &[AuditTrackRow]) -> Vec<RuleHit> {
+    let mut hits = Vec::new();
+    for t in tracks {
+        for (field, value) in [("title", &t.title), ("artist", &t.artist)] {
+            if is_placeholder(value) {
+                hits.push(RuleHit {
+                    rule_id: "R01",
+                    severity: AuditSeverity::Critical,
+                    entity_kind: EntityKind::Track,
+                    entity_id: t.id,
+                    observed: format!("{}:{}", t.id, field),
+                    evidence: serde_json::json!({
+                        "field": field,
+                        "value": value,
+                        "file_path": t.file_path,
+                    }),
+                });
+            }
+        }
+    }
+    hits
 }
 
 /// R02: año ausente en el álbum (warning).
@@ -50,4 +94,66 @@ pub fn r08_whitespace_instant(
     _albums: &[AuditAlbumRow],
 ) -> Vec<RuleHit> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soulcrate_core::AuditSeverity;
+    use uuid::Uuid;
+
+    pub(super) fn track_row(album_id: Uuid, num: i32, title: &str, artist: &str) -> AuditTrackRow {
+        AuditTrackRow {
+            id: Uuid::from_u128(u128::from(num.unsigned_abs())),
+            album_id,
+            disc_number: 1,
+            track_number: num,
+            title: title.to_string(),
+            artist: artist.to_string(),
+            duration_ms: 200_000,
+            file_path: format!("/music/{album_id}/{num:02} - {title}.flac"),
+            file_size_bytes: 25_000_000,
+            file_mtime_unix: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn r01_flags_placeholder_and_empty_identity() {
+        let album_id = Uuid::from_u128(1);
+        let tracks = vec![
+            track_row(album_id, 1, "Track 01", "Portishead"),
+            track_row(album_id, 2, "Sour Times", "Unknown Artist"),
+            track_row(album_id, 3, "", "Portishead"),
+            track_row(album_id, 4, "Glory Box", "Portishead"),
+        ];
+        let hits = r01_missing_identity(&tracks);
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| h.rule_id == "R01"));
+        assert!(hits.iter().all(|h| h.severity == AuditSeverity::Critical));
+        let fields: Vec<&str> = hits
+            .iter()
+            .map(|h| {
+                h.evidence
+                    .get("field")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(fields, vec!["title", "artist", "title"]);
+    }
+
+    #[test]
+    fn r01_accepts_case_insensitive_placeholders() {
+        let album_id = Uuid::from_u128(1);
+        let tracks = vec![
+            track_row(album_id, 1, "  TRACK 12  ", "Portishead"),
+            track_row(album_id, 2, "Untitled", "Desconocido"),
+            track_row(album_id, 3, "No Title", "Artista Desconocido"),
+            track_row(album_id, 4, "Track ", "Portishead"),
+            track_row(album_id, 5, "Mysterons", "Portishead"),
+        ];
+        let hits = r01_missing_identity(&tracks);
+        // 1 (title) + 2 (title+artist) + 2 (title+artist); "Track " sin dígitos no es placeholder.
+        assert_eq!(hits.len(), 5);
+    }
 }
