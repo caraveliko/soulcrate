@@ -104,10 +104,12 @@ Severidades: `critical` = rompe la identificación; `warning` = rompe la experie
 | R04 | Numeración rota | warning | instant | Por `(album_id, disc_number)` con ≥2 pistas: `track_number` duplicado, o huecos en 1..max. |
 | R05 | Artista incoherente | warning | instant | `tracks.artist` ≠ `albums.album_artist` (comparación normalizada: trim + case-fold) Y el álbum no es compilación. Heurística de compilación: >2 artistas distintos entre las pistas del álbum → se omite la regla. |
 | R06 | Álbum duplicado | warning | instant | Dos `albums` con mismo `normalized_key` y distinto `root_path`. |
-| R07 | Mojibake | info | deep | Lectura lofty de title/artist/album/genre/comment: detectar secuencias UTF-8-leído-como-latin1/cp1252 ("Ã"+carácter, "Â", "â€", etc.). Proponer decodificación inversa solo si el round-trip es exacto y el resultado es UTF-8 válido y distinto. |
-| R08 | Espacios basura | info | instant+deep | Espacios iniciales/finales o dobles en campos de texto. Instant sobre campos en BD; deep sobre el resto. |
-| R09 | Duración desviada | warning | deep | Duración real decodificada (symphonia) vs `tracks.duration_ms`: \|Δ\| > 2000 ms. |
-| R10 | Nombre ↔ tag incoherente | info | deep | Parsear número/título del patrón del nombre de fichero y comparar con tags. Solo informativo; no propone renames en fase 1. |
+| R07 | Duración desviada | warning | deep | Duración real leída del fichero (lofty) vs `tracks.duration_ms`: \|Δ\| > 2000 ms. Solo si ambas duraciones existen (>0). Solo informa; sin fixer en fase 1. |
+| R08 | Espacios basura | info | instant | Espacios iniciales/finales o dobles en campos de texto de la BD (title/artist/album/album_artist). Fixer: trim + colapso de espacios. La variante deep vive en R09. |
+| R09 | Texto sucio en fichero | info | deep | Mojibake y espacios en los valores leídos del fichero (`extended_tags`): `fix_text` = decodificación mojibake con round-trip obligatorio + limpieza de espacios. Con fixer. |
+| R10 | Duplicado por clave normalizada | info | instant | Dos álbumes con mismo `album_artist` y `title` normalizados (trim + case-fold + colapso de espacios). Solo informa; sin fixer. |
+
+> **Refinamiento de implementación (23-dic-2026, lote E):** el catálogo implementado renumera R07/R09 respecto al diseño original: R07 pasó de mojibake a duración desviada, y el mojibake deep + espacios deep se unificaron en R09 vía `fix_text`. La regla «nombre ↔ tag incoherente» del diseño original queda aplazada fuera de la fase 1. R06 (duplicado entre raíces por `normalized_key`) y R10 (duplicado por clave normalizada en caliente) coexisten: la primera usa la clave persistida, la segunda normaliza en el momento.
 
 Cada regla es una función pura con test unitario (caso positivo y negativo sobre filas sintéticas). La evidencia (`evidence_json`) guarda el valor observado y el contexto necesario para que la UI explique *por qué* está flagged.
 
@@ -143,9 +145,8 @@ incidencia → propose_fix → preview (diff campo a campo)
 Varias reglas pueden proponer valores distintos para el mismo campo. `propose_fix` fusiona en una propuesta única por fichero con precedencia explícita:
 
 1. Identidad (Discogs, fase 2) — gana siempre.
-2. Mojibake (R07).
-3. Espacios (R08).
-4. Numeración (R04/R10).
+2. Texto (R08 instantánea / R09 profunda): mojibake con round-trip + espacios, vía `fix_text`.
+3. Numeración (R04).
 
 El diff muestra el valor final propuesto y qué reglas contribuyeron; los conflictos descartados se muestran como nota.
 
