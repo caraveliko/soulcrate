@@ -1,3 +1,4 @@
+mod audit;
 mod converter;
 mod discogs;
 mod library;
@@ -7,6 +8,10 @@ mod playlists;
 mod soulseek;
 mod tags;
 
+pub use audit::{
+    AuditAlbumRow, AuditIssueFilter, AuditMode, AuditRun, AuditSeverity, AuditTrackRow, EntityKind,
+    IssueStatus, TagIssue,
+};
 pub use converter::{
     ConversionJob, ConversionProfile, ConversionReport, CueSheet, CueTrack, IntegrityReport,
     LossyToLosslessPolicy,
