@@ -132,9 +132,95 @@ pub fn fix_text(s: &str) -> Option<String> {
     })
 }
 
+/// Fusión de propuestas con precedencia (spec §4.3).
+///
+/// Precedencia fase 1: mojibake > espacios (ambos compuestos vía
+/// [`fix_text`], prioridad 1) > numeración (prioridad 2). La identidad
+/// (Discogs, fase 2) ganará siempre cuando exista (prioridad 0).
+///
+/// Entrada: propuestas `(fichero, campo, prioridad, valor)`; gana la
+/// prioridad numérica menor y, a igual prioridad, la primera insertada.
+/// Salida: valor final por `(fichero, campo)`.
+#[must_use]
+pub fn merge_proposals(
+    mut proposals: Vec<(std::path::PathBuf, String, u8, String)>,
+) -> std::collections::BTreeMap<std::path::PathBuf, std::collections::BTreeMap<String, String>> {
+    proposals.sort_by_key(|p| p.2); // orden estable: menor prioridad numérica gana
+    let mut out: std::collections::BTreeMap<
+        std::path::PathBuf,
+        std::collections::BTreeMap<String, String>,
+    > = std::collections::BTreeMap::new();
+    for (path, field, _prio, value) in proposals {
+        out.entry(path).or_default().entry(field).or_insert(value);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fix_mojibake, fix_text, fix_whitespace, parse_track_number};
+    use super::{fix_mojibake, fix_text, fix_whitespace, merge_proposals, parse_track_number};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    #[test]
+    fn merge_prefers_lower_priority_number() {
+        let path = PathBuf::from("/music/a/01 - Song.flac");
+        // Se inserta primero la de prioridad 2 para verificar que el orden
+        // de entrada no importa: gana la prioridad numérica menor.
+        let merged = merge_proposals(vec![
+            (
+                path.clone(),
+                "TITLE".to_string(),
+                2,
+                "numeración".to_string(),
+            ),
+            (path.clone(), "TITLE".to_string(), 1, "texto".to_string()),
+        ]);
+        assert_eq!(
+            merged
+                .get(&path)
+                .and_then(|f| f.get("TITLE"))
+                .map(String::as_str),
+            Some("texto")
+        );
+    }
+
+    #[test]
+    fn merge_keeps_distinct_fields_and_paths() {
+        let a = PathBuf::from("/music/a/01 - Song.flac");
+        let b = PathBuf::from("/music/b/02 - Other.flac");
+        let merged = merge_proposals(vec![
+            (a.clone(), "TITLE".to_string(), 1, "Título".to_string()),
+            (a.clone(), "TRACKNUMBER".to_string(), 2, "1".to_string()),
+            (b.clone(), "ARTIST".to_string(), 1, "Artista".to_string()),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged.get(&a).map(BTreeMap::len),
+            Some(2),
+            "campos distintos coexisten en el mismo fichero"
+        );
+        assert_eq!(
+            merged
+                .get(&a)
+                .and_then(|f| f.get("TRACKNUMBER"))
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            merged
+                .get(&b)
+                .and_then(|f| f.get("ARTIST"))
+                .map(String::as_str),
+            Some("Artista")
+        );
+    }
+
+    #[test]
+    fn merge_of_empty_input_is_empty() {
+        let empty: BTreeMap<PathBuf, BTreeMap<String, String>> = BTreeMap::new();
+        assert_eq!(merge_proposals(Vec::new()), empty);
+    }
 
     #[test]
     fn parses_leading_track_number_from_file_name() {
