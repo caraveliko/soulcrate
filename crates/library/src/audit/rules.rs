@@ -6,7 +6,7 @@
 
 use super::RuleHit;
 use soulcrate_core::{AuditAlbumRow, AuditSeverity, AuditTrackRow, EntityKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Placeholders de identidad reconocidos (spec §3 R01, case-insensitive).
@@ -134,10 +134,49 @@ pub fn r04_numbering(tracks: &[AuditTrackRow]) -> Vec<RuleHit> {
     hits
 }
 
-/// R05: artista de pista incoherente con el álbum (warning).
+/// Normalización para comparar artistas: trim + case-fold.
+fn norm(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+/// R05: artista de pista incoherente con `album_artist` (warning).
+///
+/// Heurística de compilación (spec §3): si el álbum tiene >2 artistas
+/// distintos normalizados entre sus pistas, se omite la regla.
 #[must_use]
-pub fn r05_artist_mismatch(_tracks: &[AuditTrackRow], _albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
-    Vec::new()
+pub fn r05_artist_mismatch(tracks: &[AuditTrackRow], albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
+    let album_map: BTreeMap<Uuid, &AuditAlbumRow> = albums.iter().map(|a| (a.id, a)).collect();
+    let mut by_album: BTreeMap<Uuid, Vec<&AuditTrackRow>> = BTreeMap::new();
+    for t in tracks {
+        by_album.entry(t.album_id).or_default().push(t);
+    }
+    let mut hits = Vec::new();
+    for (album_id, group) in by_album {
+        let Some(album) = album_map.get(&album_id) else {
+            continue;
+        };
+        let distinct: BTreeSet<String> = group.iter().map(|t| norm(&t.artist)).collect();
+        if distinct.len() > 2 {
+            continue; // compilación/varios artistas → no flaggear
+        }
+        let expected = norm(&album.album_artist);
+        for t in group {
+            if norm(&t.artist) != expected {
+                hits.push(RuleHit {
+                    rule_id: "R05",
+                    severity: AuditSeverity::Warning,
+                    entity_kind: EntityKind::Track,
+                    entity_id: t.id,
+                    observed: format!("{}:{}", t.id, norm(&t.artist)),
+                    evidence: serde_json::json!({
+                        "track_artist": t.artist,
+                        "album_artist": album.album_artist,
+                    }),
+                });
+            }
+        }
+    }
+    hits
 }
 
 /// R06: álbumes duplicados por `normalized_key` (warning).
@@ -381,5 +420,59 @@ mod tests {
         let hits = r04_numbering(&discs);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].observed, format!("{album_id}:2"));
+    }
+
+    #[test]
+    fn r05_flags_artist_mismatch_with_normalized_comparison() {
+        let album_id = Uuid::from_u128(20);
+        let albums = vec![album_row(
+            album_id,
+            "Portishead",
+            "Dummy",
+            Some(1994),
+            None,
+            None,
+            "/music/a",
+        )];
+        let tracks = vec![
+            track_row(album_id, 1, "Mysterons", "Portishead"),
+            // Mismo artista con distinto case/espacios → no es mismatch.
+            track_row(album_id, 2, "Sour Times", "  portishead  "),
+            track_row(album_id, 3, "Glory Box", "Someone Else"),
+        ];
+        let hits = r05_artist_mismatch(&tracks, &albums);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, "R05");
+        assert_eq!(hits[0].severity, AuditSeverity::Warning);
+        assert_eq!(hits[0].entity_kind, EntityKind::Track);
+        assert_eq!(hits[0].entity_id, tracks[2].id);
+    }
+
+    #[test]
+    fn r05_skips_compilations_with_more_than_two_artists() {
+        let album_id = Uuid::from_u128(21);
+        let albums = vec![album_row(
+            album_id,
+            "Varios",
+            "Compilado",
+            Some(2000),
+            None,
+            None,
+            "/music/b",
+        )];
+        let tracks = vec![
+            track_row(album_id, 1, "A", "Artist One"),
+            track_row(album_id, 2, "B", "Artist Two"),
+            track_row(album_id, 3, "C", "Artist Three"),
+        ];
+        // >2 artistas distintos normalizados → compilación, no se flaggea.
+        assert_eq!(r05_artist_mismatch(&tracks, &albums), [] as [RuleHit; 0]);
+    }
+
+    #[test]
+    fn r05_skips_tracks_without_album_row() {
+        let missing = Uuid::from_u128(99);
+        let tracks = vec![track_row(missing, 1, "A", "Nobody")];
+        assert_eq!(r05_artist_mismatch(&tracks, &[]), [] as [RuleHit; 0]);
     }
 }
