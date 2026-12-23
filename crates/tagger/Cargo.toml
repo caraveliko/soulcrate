@@ -1,0 +1,29 @@
+[package]
+name = "soulcrate-tagger"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+governor.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+soulcrate-core.workspace = true
+soulcrate-db.workspace = true
+soulcrate-library.workspace = true
+strsim.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true

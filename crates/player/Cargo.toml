@@ -1,0 +1,25 @@
+[package]
+name = "soulcrate-player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+cpal.workspace = true
+crossbeam-channel.workspace = true
+ringbuf.workspace = true
+soulcrate-core.workspace = true
+souvlaki.workspace = true
+symphonia.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true

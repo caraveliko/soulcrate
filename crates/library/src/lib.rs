@@ -1,0 +1,25 @@
+pub mod actions;
+pub mod covers;
+pub mod format_expr;
+pub mod fs_ops;
+pub mod metadata;
+pub mod mutations;
+pub mod organizer;
+pub mod play_tracker;
+pub mod reorganizer;
+pub mod scanner;
+pub mod tag_editor;
+pub mod template;
+
+pub use actions::preview_actions;
+pub use covers::CoverCache;
+pub use format_expr::{evaluate_format, match_filename_pattern};
+pub use fs_ops::{atomic_move, compute_xxh3_file, compute_xxh3_sampled, copy_verify_and_swap};
+pub use metadata::LoftyMetadataStore;
+pub use mutations::{LIBRARY_WRITE_MODE_KEY, MutationApplyOutcome, MutationManager};
+pub use organizer::LibraryOrganizer;
+pub use play_tracker::{restore_player_queue, spawn_play_tracker};
+pub use reorganizer::LibraryReorganizer;
+pub use scanner::{LibraryScanner, LibraryWatcher, ScanSummary};
+pub use tag_editor::TagEditorService;
+pub use template::{render_track_path, sanitize_path_component};

@@ -1,0 +1,39 @@
+[package]
+name = "soulcrate-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "soulcrate_ui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+soulcrate-converter.workspace = true
+soulcrate-core.workspace = true
+soulcrate-daemon.workspace = true
+soulcrate-db.workspace = true
+soulcrate-library.workspace = true
+soulcrate-player.workspace = true
+soulcrate-soulseek.workspace = true
+soulcrate-tagger.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

@@ -1,0 +1,27 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Node / Vite / Svelte
+node_modules/
+/crates/ui/dist/
+/crates/ui/.svelte-kit/
+
+# SQLite & SoulCrate runtime data
+*.db
+*.db-wal
+*.db-shm
+*.part
+.soulcrate-cache/
+.soulcrate-backups/
+.soulcrate-batches/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
