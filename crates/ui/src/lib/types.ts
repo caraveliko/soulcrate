@@ -1,3 +1,4 @@
+export * from "./types/audit";
 export * from "./types/converter";
 export * from "./types/discogs";
 export * from "./types/library";
