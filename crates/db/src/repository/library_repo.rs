@@ -12,8 +12,7 @@ use uuid::Uuid;
 
 use super::helpers::{
     db_err, descendant_like_pattern, fmt_dt, parse_fts_terms, parse_uuid, row_to_album,
-    row_to_library_root, row_to_mutation_file, row_to_mutation_plan, row_to_scan_run,
-    row_to_track,
+    row_to_library_root, row_to_mutation_file, row_to_mutation_plan, row_to_scan_run, row_to_track,
 };
 
 #[async_trait]
