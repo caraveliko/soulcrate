@@ -3,7 +3,7 @@ use crate::scanner::LibraryScanner;
 use chrono::Utc;
 use soulcrate_core::{
     CoreError, CoreResult, MutationFileRecord, MutationOperations, MutationPlanRecord,
-    MutationUndoReport,
+    MutationUndoReport, PlannedEdit,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,11 +15,26 @@ use super::io::{
 };
 use super::{MutationApplyOutcome, MutationManager};
 
+/// Igualdad de valores de tag: coincidencia literal o, si ambos lados son
+/// números, igualdad numérica. lofty re-escribe los campos numéricos
+/// (TRACKNUMBER, DATE…) como número y la re-lectura pierde el padding
+/// ("01" → "1"); eso NO es un mismatch (desviación documentada del plan:
+/// la comparación estricta rompía los flujos legítimos existentes).
+fn tag_values_equal(expected: &str, got: &str) -> bool {
+    if expected == got {
+        return true;
+    }
+    match (expected.trim().parse::<i64>(), got.trim().parse::<i64>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Compara los campos pretendidos con lo realmente leído tras escribir
 /// (verificación de re-lectura, spec §4.2). Devuelve descripciones de
 /// mismatch (vacío = todo correcto). El editor lee y escribe claves
-/// canónicas (TITLE, ARTIST, DATE…): la comparación usa las mismas claves,
-/// sin normalizar.
+/// canónicas (TITLE, ARTIST, DATE…): las CLAVES se comparan tal cual, sin
+/// normalizar; los VALORES admiten igualdad numérica (`tag_values_equal`).
 #[must_use]
 pub(crate) fn verify_written_fields(
     path: &str,
@@ -29,7 +44,8 @@ pub(crate) fn verify_written_fields(
     let mut mismatches = Vec::new();
     for (field, value) in expected {
         let got = actual.get(field).map(|v| v.join("; "));
-        if got.as_deref() != Some(value.as_str()) {
+        let ok = got.as_deref().is_some_and(|g| tag_values_equal(value, g));
+        if !ok {
             mismatches.push(format!(
                 "{path}: campo '{field}' esperaba '{value}', leído '{got:?}'"
             ));
@@ -305,6 +321,18 @@ impl MutationManager {
     ) -> CoreResult<()> {
         for (i, edit) in ops.edits.iter().enumerate() {
             apply_edit_atomic(self.metadata.as_ref(), edit, outcome.plan_id, i)?;
+            // Verificación de re-lectura (spec §4.2), solo para edits de tags:
+            // si lo leído no coincide con lo pretendido, se restaura ESTE
+            // fichero desde su backup (la misma primitiva que usa `undo_plan`)
+            // y el lote continúa con los demás (informe por fichero, spec §6).
+            if !edit.set_fields.is_empty() {
+                let mismatches = self.verify_tag_edit(edit);
+                if !mismatches.is_empty() {
+                    self.restore_after_mismatch(&mut files[i], edit, mismatches, outcome)
+                        .await?;
+                    continue;
+                }
+            }
             let after_hash = compute_xxh3_file(Path::new(&edit.path)).await?;
             files[i].after_hash = Some(after_hash);
             files[i].status = "applied".to_string();
@@ -337,6 +365,57 @@ impl MutationManager {
             outcome.created_files += 1;
             outcome.exported_paths.push(PathBuf::from(&create.path));
         }
+        Ok(())
+    }
+
+    /// Re-lectura de verificación (spec §4.2): compara los campos pretendidos
+    /// del edit con lo que el store devuelve tras la escritura. Un fallo de
+    /// lectura también cuenta como fallo de verificación: sin re-lectura no
+    /// hay confirmación de que el fichero quedó como se pretendía.
+    fn verify_tag_edit(&self, edit: &PlannedEdit) -> Vec<String> {
+        match self.metadata.read_extended_tags(Path::new(&edit.path)) {
+            Ok(actual) => verify_written_fields(&edit.path, &edit.set_fields, &actual),
+            Err(e) => vec![format!(
+                "{}: verificación de re-lectura fallida: {e}",
+                edit.path
+            )],
+        }
+    }
+
+    /// Restaura un fichero cuya verificación falló desde su backup con la
+    /// misma primitiva que `undo_plan` (`restore_backup_atomic`), lo marca
+    /// como fallido y añade los mismatches al informe. El backup NO se borra:
+    /// el plan sigue siendo deshacible y auditable (spec §6).
+    async fn restore_after_mismatch(
+        &self,
+        file: &mut MutationFileRecord,
+        edit: &PlannedEdit,
+        mismatches: Vec<String>,
+        outcome: &mut MutationApplyOutcome,
+    ) -> CoreResult<()> {
+        match file.backup_path.clone() {
+            Some(backup) => {
+                if let Err(e) =
+                    restore_backup_atomic(Path::new(&backup), Path::new(&edit.path)).await
+                {
+                    outcome.errors.push(format!(
+                        "{}: la restauración automática falló: {e}",
+                        edit.path
+                    ));
+                }
+            }
+            None => outcome.errors.push(format!(
+                "{}: falta la copia de seguridad; no se restaura",
+                edit.path
+            )),
+        }
+        // `after_hash` se deja a None: el fichero ya no refleja una escritura
+        // aplicada y `undo_plan` volverá a restaurarlo desde el backup sin
+        // comprobaciones de hash (idempotente).
+        file.after_hash = None;
+        file.status = "failed".to_string();
+        self.repo.save_mutation_file(file).await?;
+        outcome.errors.extend(mismatches);
         Ok(())
     }
 
@@ -689,5 +768,27 @@ mod tests {
             &actual(&[("GENRE", &["Rock", "Pop"])]),
         );
         assert_eq!(mismatches, [] as [String; 0]);
+    }
+
+    #[test]
+    fn numeros_con_padding_equivalen() {
+        // lofty normaliza los campos numéricos al re-leer ("01" → "1"):
+        // la igualdad numérica cuenta como verificación correcta.
+        let mismatches = verify_written_fields(
+            "/m/a.flac",
+            &expected(&[("TRACKNUMBER", "01"), ("DATE", "2015")]),
+            &actual(&[("TRACKNUMBER", &["1"]), ("DATE", &["2015"])]),
+        );
+        assert_eq!(mismatches, [] as [String; 0]);
+    }
+
+    #[test]
+    fn numeros_distintos_son_mismatch() {
+        let mismatches = verify_written_fields(
+            "/m/a.flac",
+            &expected(&[("TRACKNUMBER", "01")]),
+            &actual(&[("TRACKNUMBER", &["2"])]),
+        );
+        assert_eq!(mismatches.len(), 1);
     }
 }
