@@ -20,6 +20,7 @@
   <div
     class="modal"
     role="dialog"
+    tabindex="-1"
     aria-modal="true"
     aria-label="Previsualización de correcciones"
     onclick={(event) => event.stopPropagation()}
