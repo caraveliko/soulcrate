@@ -1295,3 +1295,36 @@ git commit -m "docs: refinamiento del spec §5 — Salud de tags como tarjeta en
 - Testing de componentes Svelte (vitest solo cubre lógica pura en este lote).
 - Retirada del transporte HTTP/web del frontend (~95 `fetch`): auditoría aparte.
 - Fases 2 (Discogs) y 3 (huella acústica) del diseño de salud de tags.
+
+---
+
+## Notas de implementación (24-dic-2026, ejecución vía MCP en C0nr4D)
+
+Desviaciones documentadas según la regla «si el plan contradice el código real,
+manda el código»:
+
+1. **Shell Tauri real (`lib.rs`)**: `UiState` usa `db: SqliteDb`,
+   `mutations: Arc<MutationManager>` y `TagEditorService::new(metadata, mutations)`
+   (no la firma con `library_roots/policy/backup_store` que aparecía en el borrador
+   del plan). El `TagAudit` se construye justo después de `tag_editor` y antes de
+   `AutoTagger` (que mueve `metadata`), con `metadata.clone()` y `Arc::new(bus.clone())`;
+   `app.manage` recibe `audit` y `deep_cancel: Arc<Mutex<Option<CancellationToken>>>`.
+2. **Puerta clippy con `--no-deps`**: `cargo clippy -p soulcrate-ui --all-targets -- -D warnings`
+   lintea también las dependencias de workspace; `soulcrate-daemon` tiene dos lints
+   pedantic preexistentes en `api/settings.rs` (`struct_excessive_bools`,
+   `map_unwrap_or`) y este lote no toca el daemon. La puerta del lote es
+   `cargo clippy --no-deps -p soulcrate-ui -p soulcrate-library --all-targets -- -D warnings`.
+   Los lints del daemon quedan como deuda conocida para un lote de limpieza.
+3. **Dos lints preexistentes del crate `ui` corregidos** en `covers.rs` (territorio
+   del lote, arreglos mecánicos que preservan comportamiento):
+   `map_unwrap_or` → `is_ok_and`, y `bool_to_int_with_if` → `u8::from(...)`.
+4. **`TagHealthCard`**: usa el patrón del repo para eventos (`onMount` +
+   `subscribeEvents().then(...)` + `onDestroy` con unlisten, como `SoulseekView`),
+   no un `onMount` que devuelve una Promise. Añade la prop `refreshSignal`
+   (cableada a `report` en `HealthView`) para recargar incidencias cuando la vista
+   refresca su informe o sus raíces.
+5. **`svelte-check` añadido como devDependency** (antes se invocaba solo vía bunx);
+   vitest 5.1.2 instalado; 11 tests de `tagHealth.test.ts` verdes.
+6. **Delegaciones en `TagAudit`** (`list_issues`, `set_issue_status`): añadidas como
+   único toque al crate `library`; los 114 tests del núcleo siguen verdes tras el cambio.
+7. **Deuda preexistente de svelte-check**: 13 errores en `LibraryView.svelte` (variables usadas antes de declarar, comparación sin overlap) y `TagEditor.svelte` (`codec` inexistente en `AudioFileMetadata`, `TagConvertersPanel`/`TagDiscogsPanel` usados sin importar). Ninguno es del lote F; la puerta del lote es «cero errores nuevos en los ficheros del lote» (verificado: svelte-check no señala ningún fichero de F). Quedan para un lote de limpieza del frontend.

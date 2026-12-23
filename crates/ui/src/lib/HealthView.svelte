@@ -20,6 +20,7 @@
   import Icon from "./Icon.svelte";
   import HealthReportCards from "./health/HealthReportCards.svelte";
   import HealthSafetyCard from "./health/HealthSafetyCard.svelte";
+  import TagHealthCard from "./health/TagHealthCard.svelte";
   import type {
     AutoTagApplyReport,
     AutoTagAssignment,
@@ -622,6 +623,8 @@
     onPruneBackups={handlePruneBackups}
     onUndoPlan={handleUndoPlan}
   />
+
+  <TagHealthCard {libraryRoots} refreshSignal={report} />
 
   {#if report}
     <HealthReportCards {report} />
