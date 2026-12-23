@@ -187,7 +187,7 @@ pub(crate) async fn audit_apply_fix(
 }
 ```
 
-NOTA: `TagAudit` debe exponer `list_issues` y `set_issue_status` como métodos públicos que delegan en el repo. Verificar con `grep -n 'pub async fn list_issues\|pub async fn set_issue_status' crates/library/src/audit/mod.rs`. Si NO existen (el núcleo los usa vía `self.repo`), añadir en `crates/library/src/audit/mod.rs` dos delegaciones públicas mínimas:
+NOTA (verificado en el repo: estos métodos NO existen aún en `TagAudit`): añadir en `crates/library/src/audit/mod.rs` dos delegaciones públicas mínimas — es lo único que este lote toca en `library`:
 
 ```rust
 /// Listado de incidencias para la UI (lote F).
@@ -206,7 +206,7 @@ pub async fn set_issue_status(
 }
 ```
 
-Esto es lo único que puede tocar `library` en este lote, y solo si falta. Si se añade, correr también los gates de library en la Pi o en el PC (`cargo test -p soulcrate-library`) antes de commitear.
+Esto es lo único que puede tocar `library` en este lote. Al añadirlo, correr también `cargo test -p soulcrate-library` (los 114 tests del núcleo deben seguir verdes) antes de commitear.
 
 - [ ] **Step 2: `commands/mod.rs`** — añadir `pub(crate) mod audit;` junto a los demás módulos.
 
@@ -268,10 +268,10 @@ Esperado: los tres limpios. Si clippy marca `await_holding_lock` en `audit_pause
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/ui/src-tauri/src/commands/audit.rs crates/ui/src-tauri/src/commands/mod.rs crates/ui/src-tauri/src/lib.rs
+git add crates/ui/src-tauri/src/commands/audit.rs crates/ui/src-tauri/src/commands/mod.rs crates/ui/src-tauri/src/lib.rs crates/library/src/audit/mod.rs
 git commit -m "feat(ui): comandos Tauri del audit de salud de tags (instant, deep pausable, issues, propose/preview/apply)"
 ```
-(Si se añadieron las delegaciones en library, incluir ese fichero en el commit y correr antes `cargo test -p soulcrate-library`.)
+(Incluye las delegaciones públicas de `TagAudit`; verificar antes `cargo test -p soulcrate-library`.)
 
 ---
 
