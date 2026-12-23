@@ -3,13 +3,14 @@ use crate::media_controls::OsMediaControls;
 use crate::output::CpalOutput;
 use async_trait::async_trait;
 use crossbeam_channel::{Receiver, Sender};
-use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Split};
+use ringbuf::{HeapCons, HeapRb};
 use soulcrate_core::{
     AppEvent, AudioPlayer, CoreError, CoreResult, EventBus, PlayableTrack, PlaybackState,
     PlayerSnapshot, ReplayGainMode,
 };
 use souvlaki::MediaControlEvent;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -99,6 +100,69 @@ impl Drop for NativeAudioPlayer {
     }
 }
 
+/// Worker-side handle to the consumer end of the playback ringbuf.
+///
+/// ringbuf 0.4 only allows discarding buffered items from the consumer side
+/// (`Consumer::clear`; there is no producer-side equivalent), but the
+/// consumer lives in different places depending on the output mode.
+pub(crate) enum ConsumerHandle {
+    /// Headless / cpal-fallback mode: the worker owns the consumer, so both
+    /// the tick drain and the flush run inline.
+    Owned(HeapCons<f32>),
+    /// cpal mode: the audio callback owns the consumer, so the worker can
+    /// only REQUEST a flush through an atomic flag that the callback checks
+    /// on every invocation (see `output::apply_flush_request`). Real-time
+    /// safe: no locks, no allocations, no syscalls on the audio thread.
+    Remote(Arc<AtomicBool>),
+}
+
+impl ConsumerHandle {
+    /// Discards up to `max_samples` buffered samples so headless playback
+    /// progresses; no-op in cpal mode, where the audio callback drains the
+    /// ring itself.
+    fn drain(&mut self, max_samples: u32) {
+        if let Self::Owned(cons) = self {
+            for _ in 0..max_samples {
+                if cons.try_pop().is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Drops every buffered sample. Called ONLY on MANUAL
+    /// seek/stop/next/previous; the natural gapless advance inside
+    /// `GaplessPlaybackEngine::pump_into` must never flush, so track
+    /// transitions stay seamless.
+    fn flush(&mut self) {
+        match self {
+            Self::Owned(cons) => {
+                cons.clear();
+            }
+            Self::Remote(flush_requested) => {
+                flush_requested.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Applies a MANUAL seek (user-initiated seek/stop) and flushes the ringbuf
+/// so audio buffered from the old position is discarded immediately instead
+/// of keep playing for up to ~1 s (the ring capacity) after the jump.
+///
+/// The flush is routed through [`ConsumerHandle`]: inline `Consumer::clear`
+/// when the worker owns the consumer (headless/fallback), atomic flush
+/// request consumed by the audio callback when cpal owns it.
+pub(crate) fn seek_and_flush(
+    engine: &mut GaplessPlaybackEngine,
+    consumer: &mut ConsumerHandle,
+    position_ms: u64,
+) -> CoreResult<()> {
+    engine.seek(position_ms)?;
+    consumer.flush();
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn audio_worker_loop(
     rx: &Receiver<PlayerCommand>,
@@ -108,27 +172,26 @@ fn audio_worker_loop(
     headless: bool,
 ) {
     let rb = HeapRb::<f32>::new(44100 * 2);
-    let (mut prod, mut headless_cons) = rb.split();
+    let (mut prod, cons) = rb.split();
 
-    let (output_rate, _cpal_guard, is_headless) = if headless {
-        (44100_u32, None, true)
+    let (output_rate, _cpal_guard, mut consumer) = if headless {
+        (44100_u32, None, ConsumerHandle::Owned(cons))
     } else {
-        match CpalOutput::try_open(headless_cons) {
+        let flush_requested = Arc::new(AtomicBool::new(false));
+        match CpalOutput::try_open(cons, Arc::clone(&flush_requested)) {
             Ok(out) => {
                 let rate = out.sample_rate();
-                // Create a dummy consumer placeholder when CPAL owns the real one
-                let dummy_rb = HeapRb::<f32>::new(8);
-                let (_, dummy_cons) = dummy_rb.split();
-                headless_cons = dummy_cons;
-                (rate, Some(out), false)
+                // The audio callback owns the consumer from now on; flushes
+                // are requested through the shared atomic flag.
+                (rate, Some(out), ConsumerHandle::Remote(flush_requested))
             }
             Err(e) => {
                 tracing::warn!(error = %e, "falling back to headless audio sink");
+                // `cons` was consumed by the failed `try_open`: start a fresh ring.
                 let rb2 = HeapRb::<f32>::new(44100 * 2);
                 let (p2, c2) = rb2.split();
                 prod = p2;
-                headless_cons = c2;
-                (44100_u32, None, true)
+                (44100_u32, None, ConsumerHandle::Owned(c2))
             }
         }
     };
@@ -216,7 +279,12 @@ fn audio_worker_loop(
                 PlayerCommand::Stop => {
                     state = PlaybackState::Stopped;
                     last_emitted_track = None;
-                    let _ = engine.seek(0);
+                    if let Err(e) = seek_and_flush(&mut engine, &mut consumer, 0) {
+                        bus.publish(AppEvent::SystemError {
+                            component: "player".to_string(),
+                            message: format!("stop (rewind to 0ms): {e}"),
+                        });
+                    }
                     media_controls.update_playback(state);
                     bus.publish(AppEvent::PlaybackStateChanged {
                         state,
@@ -225,6 +293,9 @@ fn audio_worker_loop(
                 }
                 PlayerCommand::Next => {
                     if let Ok(advanced) = engine.next_track() {
+                        // Manual skip: drop audio from the old track buffered
+                        // in the ring so the new track is heard immediately.
+                        consumer.flush();
                         if !advanced {
                             state = PlaybackState::Stopped;
                         }
@@ -237,7 +308,11 @@ fn audio_worker_loop(
                     }
                 }
                 PlayerCommand::Previous => {
-                    let _ = engine.previous_track();
+                    if engine.previous_track().is_ok() {
+                        // Manual skip: drop audio from the old track buffered
+                        // in the ring so the new track is heard immediately.
+                        consumer.flush();
+                    }
                     last_emitted_track = engine.current_track().map(|t| t.track_id);
                     media_controls.update_metadata(engine.current_track());
                     bus.publish(AppEvent::PlaybackStateChanged {
@@ -246,7 +321,12 @@ fn audio_worker_loop(
                     });
                 }
                 PlayerCommand::Seek(ms) => {
-                    let _ = engine.seek(ms);
+                    if let Err(e) = seek_and_flush(&mut engine, &mut consumer, ms) {
+                        bus.publish(AppEvent::SystemError {
+                            component: "player".to_string(),
+                            message: format!("seek to {ms}ms: {e}"),
+                        });
+                    }
                 }
                 PlayerCommand::SetVolume(v) => {
                     volume = v.clamp(0.0, 1.0);
@@ -287,14 +367,10 @@ fn audio_worker_loop(
                 }
             }
 
-            if is_headless {
-                // Drain ~10ms of stereo samples per tick so headless playback progresses
-                for _ in 0..(output_rate / 100) * 2 {
-                    if headless_cons.try_pop().is_none() {
-                        break;
-                    }
-                }
-            }
+            // Headless playback progresses by draining ~10 ms of stereo
+            // samples per tick; in cpal mode the audio callback drains the
+            // ring and this is a no-op.
+            consumer.drain((output_rate / 100) * 2);
 
             let current_id = engine.current_track().map(|t| t.track_id);
             if current_id.is_some() && current_id != last_emitted_track {
@@ -400,5 +476,112 @@ impl AudioPlayer for NativeAudioPlayer {
             },
             |g| g.clone(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::traits::{Observer, Producer};
+    use soulcrate_core::ReplayGainInfo;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    fn sample_track(title: &str) -> PlayableTrack {
+        PlayableTrack {
+            track_id: Uuid::new_v4(),
+            file_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("fixtures")
+                .join("sample.flac"),
+            title: title.to_string(),
+            artist: "Test".to_string(),
+            album: "Album".to_string(),
+            duration_ms: 1000,
+            replay_gain: ReplayGainInfo::default(),
+        }
+    }
+
+    /// Regression for the unflushed ringbuf on manual seeks: `engine.seek()`
+    /// moved the decoder and cleared `pending_samples`, but the ~1 s ringbuf
+    /// kept audio from the OLD position, so up to ~1 s of stale audio played
+    /// after the jump (same defect on Stop and manual Next/Previous). The
+    /// worker now goes through `seek_and_flush`, exercised here: against the
+    /// old seek-only path the ring would still hold ~88200 stale samples.
+    #[test]
+    fn manual_seek_flushes_stale_audio_from_ringbuf() {
+        let rb = HeapRb::<f32>::new(44100 * 2); // same capacity as the worker
+        let (mut prod, cons) = rb.split();
+        let mut consumer = ConsumerHandle::Owned(cons);
+        let mut engine = GaplessPlaybackEngine::new(44100);
+        if let Err(e) = engine.set_queue(vec![sample_track("One"), sample_track("Two")], 0) {
+            panic!("set_queue failed: {e}");
+        }
+
+        // Fill the ring with audio from the old position.
+        if let Err(e) = engine.pump_into(&mut prod) {
+            panic!("pump_into failed: {e}");
+        }
+        assert!(
+            prod.occupied_len() > 0,
+            "precondition: the ring must hold audio from the old position"
+        );
+
+        // Same flush+seek path the worker uses for the Seek and Stop commands.
+        if let Err(e) = seek_and_flush(&mut engine, &mut consumer, 500) {
+            panic!("seek_and_flush failed: {e}");
+        }
+
+        assert_eq!(
+            prod.occupied_len(),
+            0,
+            "a manual seek must leave the ringbuf empty"
+        );
+        assert!(
+            engine.position_ms() >= 450,
+            "the engine must jump to the seek target, got {} ms",
+            engine.position_ms()
+        );
+    }
+
+    /// Regression for the cpal-mode flush path: when the audio callback owns
+    /// the consumer, the worker requests the flush through the atomic flag
+    /// and the callback (simulated here via `output::apply_flush_request`)
+    /// empties the ring on its next invocation — and ONLY when a flush was
+    /// requested, so natural gapless playback (which never raises the flag)
+    /// stays intact.
+    #[test]
+    fn remote_flush_flag_empties_ring_via_callback_gate() {
+        let rb = HeapRb::<f32>::new(4096);
+        let (mut prod, mut cons) = rb.split();
+        let staged: Vec<f32> = (0..2048_u16).map(|i| f32::from(i) * 0.001).collect();
+        assert_eq!(prod.push_slice(&staged), 2048);
+        assert_eq!(cons.occupied_len(), 2048);
+
+        let flush_requested = Arc::new(AtomicBool::new(false));
+        let mut consumer = ConsumerHandle::Remote(Arc::clone(&flush_requested));
+
+        // Normal callback tick without a request: audio is untouched.
+        assert_eq!(
+            crate::output::apply_flush_request(&mut cons, &flush_requested),
+            0
+        );
+        assert_eq!(cons.occupied_len(), 2048);
+
+        // Manual seek/stop/skip in cpal mode raises the flag...
+        consumer.flush();
+        assert!(flush_requested.load(Ordering::Relaxed));
+
+        // ...and the next callback invocation empties the ring once.
+        assert_eq!(
+            crate::output::apply_flush_request(&mut cons, &flush_requested),
+            2048
+        );
+        assert_eq!(cons.occupied_len(), 0);
+        assert!(
+            !flush_requested.load(Ordering::Relaxed),
+            "the callback must consume the flush request"
+        );
     }
 }

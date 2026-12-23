@@ -4,7 +4,8 @@ use pretty_assertions::assert_eq;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Split};
 use soulcrate_core::{
-    AppEvent, AudioPlayer, EventBus, PlayableTrack, PlaybackState, ReplayGainInfo, ReplayGainMode,
+    AppEvent, AudioPlayer, EventBus, PlayableTrack, PlaybackState, PlayerSnapshot, ReplayGainInfo,
+    ReplayGainMode,
 };
 use soulcrate_player::{
     GaplessPlaybackEngine, LinearResampler, NativeAudioPlayer, SymphoniaDecoder,
@@ -18,6 +19,30 @@ fn fixtures_dir() -> PathBuf {
         .join("..")
         .join("..")
         .join("fixtures")
+}
+
+/// Polls `player.snapshot()` until `cond` holds or the timeout expires.
+/// Fixed sleeps make worker-based tests flaky: the headless worker startup
+/// (OS media controls registration) and its tick period vary widely with
+/// machine speed and load, while the snapshot properties settle eventually.
+async fn wait_for_snapshot<F>(
+    player: &NativeAudioPlayer,
+    cond: F,
+    timeout: std::time::Duration,
+) -> bool
+where
+    F: Fn(&PlayerSnapshot) -> bool,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if cond(&player.snapshot()) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 #[test]
@@ -167,7 +192,15 @@ async fn test_native_audio_player_lifecycle_and_events() {
         .await
         .unwrap();
     player.play().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        wait_for_snapshot(
+            &player,
+            |s| s.state == PlaybackState::Playing,
+            std::time::Duration::from_secs(5)
+        )
+        .await,
+        "player should reach the Playing state"
+    );
 
     let snap = player.snapshot();
     assert_eq!(snap.state, PlaybackState::Playing);
@@ -180,27 +213,59 @@ async fn test_native_audio_player_lifecycle_and_events() {
         .await
         .unwrap();
     player.next().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        wait_for_snapshot(
+            &player,
+            |s| s.queue_index == 1,
+            std::time::Duration::from_secs(5)
+        )
+        .await,
+        "next() should move the queue to index 1"
+    );
     assert_eq!(player.snapshot().queue_index, 1);
 
     player.pause().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        wait_for_snapshot(
+            &player,
+            |s| s.state == PlaybackState::Paused,
+            std::time::Duration::from_secs(5)
+        )
+        .await,
+        "pause() should move to the Paused state"
+    );
     assert_eq!(player.snapshot().state, PlaybackState::Paused);
 
     player.stop().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        wait_for_snapshot(
+            &player,
+            |s| s.state == PlaybackState::Stopped,
+            std::time::Duration::from_secs(5)
+        )
+        .await,
+        "stop() should move to the Stopped state"
+    );
     assert_eq!(player.snapshot().state, PlaybackState::Stopped);
 
+    // Poll the event bus with a deadline instead of a single drain after a
+    // fixed sleep: under load the worker may publish the events slightly
+    // after the snapshot settles. The asserted conditions are unchanged.
     let mut saw_playing = false;
     let mut saw_volume = false;
-    while let Ok(ev) = rx.try_recv() {
-        match ev {
-            AppEvent::PlaybackStateChanged {
-                state: PlaybackState::Playing,
-                ..
-            } => saw_playing = true,
-            AppEvent::VolumeChanged { .. } => saw_volume = true,
-            _ => {}
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !(saw_playing && saw_volume) && std::time::Instant::now() < deadline {
+        if let Ok(ev) = rx.try_recv() {
+            match ev {
+                AppEvent::PlaybackStateChanged {
+                    state: PlaybackState::Playing,
+                    ..
+                } => saw_playing = true,
+                AppEvent::VolumeChanged { .. } => saw_volume = true,
+                _ => {}
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
     assert!(saw_playing);
@@ -250,4 +315,97 @@ fn test_engine_enqueue_append_and_play_next() {
     empty.enqueue(vec![t1], false).unwrap();
     assert_eq!(empty.queue_len(), 1);
     assert_eq!(empty.current_track().unwrap().title, "One");
+}
+
+#[tokio::test]
+async fn test_manual_seek_near_end_flushes_ringbuf_and_advances_promptly() {
+    // End-to-end regression for the unflushed ringbuf: before the fix, a
+    // manual seek moved the decoder but left ~1 s of audio from the OLD
+    // position in the ringbuf, so the engine could only decode forward at
+    // the rate the stale audio was drained by the worker (~10 ms per tick):
+    // the queue advance lagged the seek by hundreds of milliseconds (up to
+    // ~1 s). With the producer flushed on manual seeks, the remaining audio
+    // is re-decoded from the target immediately and the engine advances to
+    // the next track within a few worker ticks.
+    let bus = EventBus::new(64);
+    let player = NativeAudioPlayer::new_headless(bus);
+
+    let flac = fixtures_dir().join("sample.flac");
+    let track = |title: &str| PlayableTrack {
+        track_id: Uuid::new_v4(),
+        file_path: flac.clone(),
+        title: title.to_string(),
+        artist: "Test".to_string(),
+        album: "Album".to_string(),
+        duration_ms: 1000,
+        replay_gain: ReplayGainInfo::default(),
+    };
+
+    if let Err(e) = player
+        .set_queue(vec![track("One"), track("Two"), track("Three")], 0)
+        .await
+    {
+        panic!("set_queue failed: {e}");
+    }
+    if let Err(e) = player.play().await {
+        panic!("play failed: {e}");
+    }
+
+    // Wait (bounded) for playback to start and naturally advance to track 2:
+    // track 1 (~1 s, the same size as the ring) is fully buffered in the
+    // first ticks and the engine moves on while its audio is drained at
+    // realtime rate. Fixed sleeps here are flaky on slow or loaded machines.
+    assert!(
+        wait_for_snapshot(
+            &player,
+            |s| s.state == PlaybackState::Playing && s.queue_index == 1,
+            std::time::Duration::from_secs(5)
+        )
+        .await,
+        "playback should start and advance naturally to track 2"
+    );
+    let snap = player.snapshot();
+    assert_eq!(snap.state, PlaybackState::Playing);
+    assert_eq!(snap.queue_index, 1, "playback should be on track 2");
+
+    // Manual seek close to the end of track 2 (~1000 ms long).
+    let target = snap.duration_ms.saturating_sub(300).max(600);
+    if let Err(e) = player.seek(target).await {
+        panic!("seek failed: {e}");
+    }
+
+    // With the ringbuf flushed, the engine exhausts track 2 and advances to
+    // track 3 within a few worker ticks (~20-60 ms). Without the flush it
+    // would take >= 300 ms: the decoder can only push ~10 ms of audio per
+    // worker tick while the stale audio drains, and every tick sleeps 10 ms,
+    // so the ~300 ms of remaining audio is a hard floor. 250 ms is the
+    // regression boundary: above the flushed path, below the unflushed one.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    let mut observed = None;
+    loop {
+        let s = player.snapshot();
+        if s.queue_index >= 2 {
+            observed = Some(s);
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let Some(s) = observed else {
+        panic!(
+            "ringbuf flush regression: the queue did not advance to track 3 within 250 ms \
+             after the manual seek; last snapshot: {:?}",
+            player.snapshot()
+        );
+    };
+    // The snapshot must reflect the seek target: after the flush the engine
+    // refills the ring from the target position (t2 tail + ~target ms of t3).
+    assert!(
+        s.position_ms + 150 >= target,
+        "snapshot should reflect the seek target: position_ms={}, target={target}",
+        s.position_ms
+    );
 }

@@ -5,13 +5,46 @@ use soulcrate_core::{
     AppEvent, AudioConverter, AudioFormat, ConversionJob, ConversionProfile, ConversionReport,
     CoreError, CoreResult, EventBus, IntegrityReport, LossyToLosslessPolicy,
 };
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::process::Command;
+use tokio::io::AsyncReadExt;
+use tokio::process::{ChildStderr, Command};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+/// Maximum number of stderr bytes retained for the error message (bounded tail).
+const STDERR_TAIL_CAP: usize = 64 * 1024;
+
+/// Spawns a task that drains `FFmpeg`'s stderr continuously while the child
+/// lives, keeping only the last [`STDERR_TAIL_CAP`] bytes for error reporting.
+///
+/// This is mandatory, not cosmetic: the OS pipe buffer is ~64 KiB, so if
+/// stderr were read only after `child.wait()`, a chatty `FFmpeg` (e.g.
+/// `-loglevel trace` on long files) would fill the pipe, block on write, and
+/// `wait()` would never return: deadlock. The task finishes by itself at EOF
+/// once the child exits or is killed.
+fn spawn_stderr_drain(mut stderr: ChildStderr) -> JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut tail: VecDeque<u8> = VecDeque::new();
+        let mut buf = [0_u8; 8 * 1024];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    tail.extend(buf[..n].iter().copied());
+                    while tail.len() > STDERR_TAIL_CAP {
+                        tail.pop_front();
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(tail.make_contiguous()).into_owned()
+    })
+}
 
 /// Concurrent `FFmpeg` worker pool supporting all lossless/lossy formats,
 /// metadata/cover preservation, FLAC+CUE splitting, and lossy->lossless guards.
@@ -92,27 +125,38 @@ impl FfmpegConverter {
             .spawn()
             .map_err(|e| CoreError::Conversion(format!("failed to spawn ffmpeg: {e}")))?;
 
-        let stderr_handle = child.stderr.take();
+        // Drain stderr in parallel from the very start: reading it only after
+        // `wait()` deadlocks when FFmpeg writes more than the pipe buffer.
+        let stderr_drain = child.stderr.take().map(spawn_stderr_drain);
 
         tokio::select! {
             () = cancel.cancelled() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                // The kill closes the pipe, so the drain task hits EOF and
+                // finishes on its own; await it so it is never left orphaned.
+                if let Some(handle) = stderr_drain {
+                    let _ = handle.await;
+                }
                 Err(CoreError::Conversion("ffmpeg job cancelled".to_string()))
             }
             status = child.wait() => {
-                let status = status.map_err(|e| CoreError::Conversion(format!("wait ffmpeg: {e}")))?;
-                if !status.success() {
-                    let mut err_msg = String::new();
-                    if let Some(mut se) = stderr_handle {
-                        use tokio::io::AsyncReadExt;
-                        let _ = se.read_to_string(&mut err_msg).await;
-                    }
-                    return Err(CoreError::Conversion(format!(
-                        "ffmpeg exited with {status}: {err_msg}"
-                    )));
+                let status =
+                    status.map_err(|e| CoreError::Conversion(format!("wait ffmpeg: {e}")))?;
+                // The child exited and closed the pipe, so the drain task ends
+                // at EOF on both the success and the failure path.
+                let err_msg = if let Some(handle) = stderr_drain {
+                    handle.await.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if status.success() {
+                    // Success: the captured stderr text is discarded.
+                    return Ok(());
                 }
-                Ok(())
+                Err(CoreError::Conversion(format!(
+                    "ffmpeg exited with {status}: {err_msg}"
+                )))
             }
         }
     }
@@ -336,5 +380,49 @@ impl AudioConverter for FfmpegConverter {
 
     async fn verify_flac_integrity(&self, path: &Path) -> CoreResult<IntegrityReport> {
         verify_flac_file(path).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Regression test for the stderr deadlock: with `-loglevel trace` `FFmpeg`
+    /// writes far more than the ~64 KiB OS pipe buffer to stderr. The old code
+    /// read stderr only AFTER `child.wait()`, so `FFmpeg` blocked writing to
+    /// the full pipe and `wait()` never returned (deadlock). With the
+    /// continuous drain task the run completes well within the 60 s timeout;
+    /// without the fix this test hangs until the timeout fires.
+    #[tokio::test]
+    async fn run_ffmpeg_with_cancel_drains_chatty_stderr_without_deadlock() {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "trace",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=5",
+            "-f",
+            "null",
+            "-",
+        ]);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            FfmpegConverter::run_ffmpeg_with_cancel(cmd, CancellationToken::new()),
+        )
+        .await;
+
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("ffmpeg run failed: {e}"),
+            Err(elapsed) => panic!(
+                "deadlock regression: ffmpeg with `-loglevel trace` did not finish within 60 s; \
+                 the stderr pipe is not being drained continuously ({elapsed:?})"
+            ),
+        }
     }
 }
