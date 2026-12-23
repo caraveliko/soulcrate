@@ -6,6 +6,8 @@
 
 use super::RuleHit;
 use soulcrate_core::{AuditAlbumRow, AuditSeverity, AuditTrackRow, EntityKind};
+use std::collections::BTreeMap;
+use uuid::Uuid;
 
 /// Placeholders de identidad reconocidos (spec §3 R01, case-insensitive).
 const PLACEHOLDERS: &[&str] = &[
@@ -91,10 +93,45 @@ pub fn r03_cover_missing(albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
         .collect()
 }
 
-/// R04: numeración rota por (álbum, disco) (warning).
+/// R04: numeración rota por (álbum, disco) con ≥2 pistas (warning):
+/// `track_number` duplicado o huecos en 1..max.
 #[must_use]
-pub fn r04_numbering(_tracks: &[AuditTrackRow]) -> Vec<RuleHit> {
-    Vec::new()
+pub fn r04_numbering(tracks: &[AuditTrackRow]) -> Vec<RuleHit> {
+    let mut groups: BTreeMap<(Uuid, i32), Vec<&AuditTrackRow>> = BTreeMap::new();
+    for t in tracks {
+        groups
+            .entry((t.album_id, t.disc_number))
+            .or_default()
+            .push(t);
+    }
+    let mut hits = Vec::new();
+    for ((album_id, disc), group) in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let mut numbers: Vec<i32> = group.iter().map(|t| t.track_number).collect();
+        numbers.sort_unstable();
+        let max = *numbers.last().unwrap_or(&0);
+        let duplicates = numbers.windows(2).any(|w| w[0] == w[1]);
+        let expected: Vec<i32> = (1..=max).collect();
+        let gaps = numbers != expected;
+        if duplicates || gaps {
+            hits.push(RuleHit {
+                rule_id: "R04",
+                severity: AuditSeverity::Warning,
+                entity_kind: EntityKind::Album,
+                entity_id: album_id,
+                observed: format!("{album_id}:{disc}"),
+                evidence: serde_json::json!({
+                    "disc": disc,
+                    "numbers": numbers,
+                    "duplicates": duplicates,
+                    "gaps": gaps,
+                }),
+            });
+        }
+    }
+    hits
 }
 
 /// R05: artista de pista incoherente con el álbum (warning).
@@ -124,19 +161,29 @@ mod tests {
     use soulcrate_core::AuditSeverity;
     use uuid::Uuid;
 
-    pub(super) fn track_row(album_id: Uuid, num: i32, title: &str, artist: &str) -> AuditTrackRow {
+    pub(super) fn track_row_disc(
+        album_id: Uuid,
+        disc: i32,
+        num: i32,
+        title: &str,
+        artist: &str,
+    ) -> AuditTrackRow {
         AuditTrackRow {
             id: Uuid::from_u128(u128::from(num.unsigned_abs())),
             album_id,
-            disc_number: 1,
+            disc_number: disc,
             track_number: num,
             title: title.to_string(),
             artist: artist.to_string(),
             duration_ms: 200_000,
-            file_path: format!("/music/{album_id}/{num:02} - {title}.flac"),
+            file_path: format!("/music/{album_id}/{disc}-{num:02} - {title}.flac"),
             file_size_bytes: 25_000_000,
             file_mtime_unix: 1_700_000_000,
         }
+    }
+
+    pub(super) fn track_row(album_id: Uuid, num: i32, title: &str, artist: &str) -> AuditTrackRow {
+        track_row_disc(album_id, 1, num, title, artist)
     }
 
     pub(super) fn album_row(
@@ -271,5 +318,68 @@ mod tests {
         assert_eq!(hits[0].entity_id, sin_cover);
         assert_eq!(hits[0].rule_id, "R03");
         assert_eq!(hits[0].severity, AuditSeverity::Warning);
+    }
+
+    #[test]
+    fn r04_accepts_consecutive_numbering() {
+        let album_id = Uuid::from_u128(7);
+        let ok = vec![
+            track_row(album_id, 1, "A", "X"),
+            track_row(album_id, 2, "B", "X"),
+            track_row(album_id, 3, "C", "X"),
+        ];
+        assert_eq!(r04_numbering(&ok), [] as [RuleHit; 0]);
+
+        // Un solo track no se evalúa (≥2 pistas).
+        let single = vec![track_row(album_id, 5, "A", "X")];
+        assert_eq!(r04_numbering(&single), [] as [RuleHit; 0]);
+    }
+
+    #[test]
+    fn r04_flags_duplicates_and_gaps() {
+        let album_id = Uuid::from_u128(7);
+
+        let dup = vec![
+            track_row(album_id, 1, "A", "X"),
+            track_row(album_id, 1, "B", "X"),
+            track_row(album_id, 3, "C", "X"),
+        ];
+        let hits = r04_numbering(&dup);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, "R04");
+        assert_eq!(hits[0].severity, AuditSeverity::Warning);
+        assert_eq!(hits[0].entity_kind, EntityKind::Album);
+        assert_eq!(hits[0].entity_id, album_id);
+        assert_eq!(
+            hits[0].evidence.get("duplicates"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(hits[0].evidence.get("gaps"), Some(&serde_json::json!(true)));
+
+        let gap = vec![
+            track_row(album_id, 1, "A", "X"),
+            track_row(album_id, 3, "C", "X"),
+        ];
+        let hits = r04_numbering(&gap);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].evidence.get("duplicates"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(hits[0].evidence.get("gaps"), Some(&serde_json::json!(true)));
+    }
+
+    #[test]
+    fn r04_evaluates_each_disc_separately() {
+        let album_id = Uuid::from_u128(7);
+        let discs = vec![
+            track_row_disc(album_id, 1, 1, "A", "X"),
+            track_row_disc(album_id, 1, 2, "B", "X"),
+            track_row_disc(album_id, 2, 1, "C", "X"),
+            track_row_disc(album_id, 2, 3, "D", "X"),
+        ];
+        let hits = r04_numbering(&discs);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].observed, format!("{album_id}:2"));
     }
 }
