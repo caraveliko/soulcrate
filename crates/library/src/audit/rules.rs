@@ -179,10 +179,34 @@ pub fn r05_artist_mismatch(tracks: &[AuditTrackRow], albums: &[AuditAlbumRow]) -
     hits
 }
 
-/// R06: álbumes duplicados por `normalized_key` (warning).
+/// R06: dos álbumes con mismo `normalized_key` y distinto `root_path`
+/// (warning). Se flaggean todos los miembros del grupo duplicado.
 #[must_use]
-pub fn r06_duplicate_albums(_albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
-    Vec::new()
+pub fn r06_duplicate_albums(albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
+    let mut by_key: BTreeMap<&str, Vec<&AuditAlbumRow>> = BTreeMap::new();
+    for a in albums {
+        by_key.entry(a.normalized_key.as_str()).or_default().push(a);
+    }
+    let mut hits = Vec::new();
+    for group in by_key.values() {
+        let roots: BTreeSet<&str> = group.iter().map(|a| a.root_path.as_str()).collect();
+        if roots.len() > 1 {
+            for a in group {
+                hits.push(RuleHit {
+                    rule_id: "R06",
+                    severity: AuditSeverity::Warning,
+                    entity_kind: EntityKind::Album,
+                    entity_id: a.id,
+                    observed: format!("{}:{}", a.id, a.root_path),
+                    evidence: serde_json::json!({
+                        "normalized_key": a.normalized_key,
+                        "roots": roots,
+                    }),
+                });
+            }
+        }
+    }
+    hits
 }
 
 /// R08 instant: espacios basura en campos almacenados en BD (info).
@@ -474,5 +498,89 @@ mod tests {
         let missing = Uuid::from_u128(99);
         let tracks = vec![track_row(missing, 1, "A", "Nobody")];
         assert_eq!(r05_artist_mismatch(&tracks, &[]), [] as [RuleHit; 0]);
+    }
+
+    #[test]
+    fn r06_flags_same_key_in_different_roots() {
+        let a = Uuid::from_u128(30);
+        let b = Uuid::from_u128(31);
+        let albums = vec![
+            album_row(
+                a,
+                "Portishead",
+                "Dummy",
+                Some(1994),
+                None,
+                None,
+                "/nas/music/dummy",
+            ),
+            album_row(
+                b,
+                "Portishead",
+                "Dummy",
+                None,
+                Some("1994"),
+                None,
+                "/local/dummy",
+            ),
+        ];
+        let hits = r06_duplicate_albums(&albums);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.rule_id == "R06"));
+        assert!(hits.iter().all(|h| h.severity == AuditSeverity::Warning));
+        let ids: Vec<Uuid> = hits.iter().map(|h| h.entity_id).collect();
+        assert!(ids.contains(&a) && ids.contains(&b));
+    }
+
+    #[test]
+    fn r06_ignores_same_root_and_different_keys() {
+        let a = Uuid::from_u128(30);
+        let b = Uuid::from_u128(31);
+        let c = Uuid::from_u128(32);
+        // Misma key, mismo root → no es duplicado.
+        let same_root = vec![
+            album_row(
+                a,
+                "Portishead",
+                "Dummy",
+                Some(1994),
+                None,
+                None,
+                "/nas/music/dummy",
+            ),
+            album_row(
+                b,
+                "Portishead",
+                "Dummy",
+                None,
+                None,
+                None,
+                "/nas/music/dummy",
+            ),
+        ];
+        assert_eq!(r06_duplicate_albums(&same_root), [] as [RuleHit; 0]);
+
+        // Keys distintas → sin hits.
+        let different = vec![
+            album_row(
+                a,
+                "Portishead",
+                "Dummy",
+                Some(1994),
+                None,
+                None,
+                "/nas/music/dummy",
+            ),
+            album_row(
+                c,
+                "Massive Attack",
+                "Mezzanine",
+                Some(1998),
+                None,
+                None,
+                "/nas/music/mezz",
+            ),
+        ];
+        assert_eq!(r06_duplicate_albums(&different), [] as [RuleHit; 0]);
     }
 }
