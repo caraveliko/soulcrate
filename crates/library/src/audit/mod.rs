@@ -18,7 +18,7 @@ pub mod rules;
 use crate::tag_editor::TagEditorService;
 use chrono::Utc;
 use soulcrate_core::{
-    AppEvent, AuditDeepCursor, AuditMode, AuditRun, AuditSeverity, AuditTrackRow,
+    AppEvent, AuditDeepCursor, AuditIssueFilter, AuditMode, AuditRun, AuditSeverity, AuditTrackRow,
     BatchTagApplyReport, BatchTagPatch, BatchTagPreview, CoreError, CoreResult, EntityKind,
     EventBus, IssueStatus, MetadataStore, TagIssue, TrackTagRecord, ports::AuditRepository,
 };
@@ -449,6 +449,21 @@ impl TagAudit {
             total: usize::try_from(total).unwrap_or(usize::MAX),
             issues_found: usize::try_from(st.new_issues.max(0)).unwrap_or(usize::MAX),
         });
+    }
+
+    /// Listado de incidencias para la UI (lote F).
+    pub async fn list_issues(&self, filter: &AuditIssueFilter) -> CoreResult<Vec<TagIssue>> {
+        self.repo.list_issues(filter).await
+    }
+
+    /// Cambio manual de estado (ignorar/resolver) para la UI (lote F).
+    pub async fn set_issue_status(
+        &self,
+        id: Uuid,
+        status: IssueStatus,
+        reason: Option<&str>,
+    ) -> CoreResult<()> {
+        self.repo.set_issue_status(id, status, reason).await
     }
 
     /// Genera una propuesta de corrección mecánica para las incidencias

@@ -48,8 +48,7 @@ async fn has_fresh_miss(cache: &CoverCache, stem: &str) -> bool {
     };
     modified
         .elapsed()
-        .map(|age| age.as_secs() < MISS_TTL_SECS)
-        .unwrap_or(false)
+        .is_ok_and(|age| age.as_secs() < MISS_TTL_SECS)
 }
 
 async fn write_miss(cache: &CoverCache, stem: &str) {
@@ -181,7 +180,11 @@ pub async fn resolve_artist_photo(
     maybe_resize(cache, source, size).await
 }
 
-async fn maybe_resize(cache: &CoverCache, source: CoverImage, size: Option<u32>) -> Option<CoverImage> {
+async fn maybe_resize(
+    cache: &CoverCache,
+    source: CoverImage,
+    size: Option<u32>,
+) -> Option<CoverImage> {
     let Some(size) = size else {
         return Some(source);
     };
@@ -286,7 +289,12 @@ fn norm(s: &str) -> String {
         .join(" ")
 }
 
-fn match_score(expected_artist: &str, expected_title: &str, got_artist: &str, got_title: &str) -> u8 {
+fn match_score(
+    expected_artist: &str,
+    expected_title: &str,
+    got_artist: &str,
+    got_title: &str,
+) -> u8 {
     let ea = norm(expected_artist);
     let et = norm(expected_title);
     let ga = norm(got_artist);
@@ -399,10 +407,8 @@ async fn search_deezer_artist_photo(client: &reqwest::Client, artist: &str) -> O
             let got = norm(item.name.as_deref().unwrap_or(""));
             let score: u8 = if got == target {
                 3
-            } else if !got.is_empty() && (got.contains(&target) || target.contains(&got)) {
-                1
             } else {
-                0
+                u8::from(!got.is_empty() && (got.contains(&target) || target.contains(&got)))
             };
             (score >= 1).then_some((score, url))
         })

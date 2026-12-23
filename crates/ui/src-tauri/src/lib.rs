@@ -3,7 +3,7 @@ use soulcrate_core::{AudioPlayer, DiscogsClient, EventBus, LibraryRepository, Me
 use soulcrate_daemon::DownloadPipelineService;
 use soulcrate_db::SqliteDb;
 use soulcrate_library::{
-    CoverCache, LibraryReorganizer, LibraryScanner, LoftyMetadataStore, MutationManager,
+    CoverCache, LibraryReorganizer, LibraryScanner, LoftyMetadataStore, MutationManager, TagAudit,
     TagEditorService, restore_player_queue, spawn_play_tracker,
 };
 use soulcrate_player::NativeAudioPlayer;
@@ -12,6 +12,8 @@ use soulcrate_tagger::{AutoTagger, DefaultReleaseMatcher, DiscogsConfig, Discogs
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct GenreCount {
@@ -41,6 +43,8 @@ pub struct UiState {
     pub cover_cache: Arc<CoverCache>,
     pub mutations: Arc<MutationManager>,
     pub bus: EventBus,
+    pub audit: Arc<TagAudit>,
+    pub deep_cancel: Arc<Mutex<Option<CancellationToken>>>,
 }
 
 mod commands;
@@ -65,8 +69,13 @@ pub fn run() {
                     let clean = id_str.trim_matches('/');
                     match uuid::Uuid::parse_str(clean) {
                         Ok(album_id) => {
-                            covers::resolve_album_cover(&state.db, &state.cover_cache, album_id, size)
-                                .await
+                            covers::resolve_album_cover(
+                                &state.db,
+                                &state.cover_cache,
+                                album_id,
+                                size,
+                            )
+                            .await
                         }
                         Err(_) => None,
                     }
@@ -74,8 +83,13 @@ pub fn run() {
                     let clean = id_str.trim_matches('/');
                     match uuid::Uuid::parse_str(clean) {
                         Ok(track_id) => {
-                            covers::resolve_track_cover(&state.db, &state.cover_cache, track_id, size)
-                                .await
+                            covers::resolve_track_cover(
+                                &state.db,
+                                &state.cover_cache,
+                                track_id,
+                                size,
+                            )
+                            .await
                         }
                         Err(_) => None,
                     }
@@ -141,6 +155,13 @@ pub fn run() {
             ));
             let reorganizer = Arc::new(LibraryReorganizer::new(repo.clone(), mutations.clone()));
             let tag_editor = Arc::new(TagEditorService::new(metadata.clone(), mutations.clone()));
+            let audit_repo: Arc<dyn soulcrate_core::AuditRepository> = Arc::new(db.clone());
+            let audit = Arc::new(TagAudit::new(
+                audit_repo,
+                tag_editor.clone(),
+                metadata.clone(),
+                Arc::new(bus.clone()),
+            ));
             let discogs_client = DiscogsHttpClient::new(
                 DiscogsConfig {
                     token: std::env::var("DISCOGS_TOKEN").ok(),
@@ -204,6 +225,8 @@ pub fn run() {
                 cover_cache,
                 mutations,
                 bus,
+                audit,
+                deep_cancel: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -313,6 +336,14 @@ pub fn run() {
             commands::soulseek::soulseek_update_anti_leecher,
             commands::soulseek::soulseek_process_staged_downloads,
             commands::converter::run_conversion,
+            commands::audit::audit_run_instant,
+            commands::audit::audit_run_deep,
+            commands::audit::audit_pause_deep,
+            commands::audit::audit_list_issues,
+            commands::audit::audit_set_issue_status,
+            commands::audit::audit_propose_fix,
+            commands::audit::audit_preview_fix,
+            commands::audit::audit_apply_fix,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SoulCrate Tauri application");

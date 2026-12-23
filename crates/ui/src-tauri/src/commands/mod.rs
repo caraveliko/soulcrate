@@ -1,3 +1,4 @@
+pub(crate) mod audit;
 pub(crate) mod converter;
 pub(crate) mod library;
 pub(crate) mod player;
