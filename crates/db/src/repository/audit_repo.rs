@@ -10,13 +10,17 @@ use sqlx::sqlite::SqliteRow;
 use uuid::Uuid;
 
 use super::helpers::{
-    SqlBind, bind_all, db_err, fmt_dt, parse_dt, parse_opt_dt, parse_uuid, push_text,
+    SqlBind, bind_all, db_err, descendant_like_pattern, fmt_dt, parse_dt, parse_opt_dt, parse_uuid,
+    push_text,
 };
 
 const ISSUE_COLS: &str = "id, fingerprint, rule_id, severity, entity_kind, entity_id, \
      evidence_json, status, ignore_reason, detected_at, resolved_at";
 const RUN_COLS: &str = "id, mode, started_at, finished_at, cursor_json, files_read, \
      errors_json, issues_found";
+const AUDIT_TRACK_COLS: &str = "t.id, t.album_id, t.disc_number, t.track_number, t.title, \
+     t.artist, t.duration_ms, t.file_path, t.file_size_bytes, t.file_mtime_unix";
+const AUDIT_TRACK_FROM: &str = "FROM tracks t JOIN albums a ON a.id = t.album_id";
 
 fn parse_severity(raw: &str) -> CoreResult<AuditSeverity> {
     match raw {
@@ -96,34 +100,102 @@ fn row_to_run(row: &SqliteRow) -> CoreResult<AuditRun> {
     })
 }
 
+fn row_to_audit_track(row: &SqliteRow) -> CoreResult<AuditTrackRow> {
+    let id: String = row.try_get("id").map_err(db_err)?;
+    let album_id: String = row.try_get("album_id").map_err(db_err)?;
+    Ok(AuditTrackRow {
+        id: parse_uuid(&id)?,
+        album_id: parse_uuid(&album_id)?,
+        disc_number: row.try_get("disc_number").map_err(db_err)?,
+        track_number: row.try_get("track_number").map_err(db_err)?,
+        title: row.try_get("title").map_err(db_err)?,
+        artist: row.try_get("artist").map_err(db_err)?,
+        duration_ms: row.try_get("duration_ms").map_err(db_err)?,
+        file_path: row.try_get("file_path").map_err(db_err)?,
+        file_size_bytes: row.try_get("file_size_bytes").map_err(db_err)?,
+        file_mtime_unix: row.try_get("file_mtime_unix").map_err(db_err)?,
+    })
+}
+
+/// Cláusula de raíz (igualdad + descendientes) con sus dos binds, siguiendo el
+/// orden de placeholders de `push_text`.
+fn push_root_clause(clauses: &mut Vec<String>, binds: &mut Vec<SqlBind>, root: &str) {
+    binds.push(SqlBind::Text(root.to_string()));
+    let eq = format!("?{}", binds.len());
+    binds.push(SqlBind::Text(descendant_like_pattern(root)));
+    let like = format!("?{}", binds.len());
+    clauses.push(format!(
+        "(a.root_path = {eq} OR a.root_path LIKE {like} ESCAPE '\\')"
+    ));
+}
+
+/// `WHERE` compuesto por AND, o cadena vacía si no hay cláusulas.
+fn join_where(clauses: &[String]) -> String {
+    if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    }
+}
+
 #[async_trait]
 impl AuditRepository for SqliteDb {
     async fn audit_track_rows(&self) -> CoreResult<Vec<AuditTrackRow>> {
-        let rows = sqlx::query(
-            "SELECT id, album_id, disc_number, track_number, title, artist, duration_ms, \
-             file_path, file_size_bytes, file_mtime_unix FROM tracks ORDER BY file_path",
-        )
-        .fetch_all(self.pool())
-        .await
-        .map_err(db_err)?;
-        rows.iter()
-            .map(|row| {
-                let id: String = row.try_get("id").map_err(db_err)?;
-                let album_id: String = row.try_get("album_id").map_err(db_err)?;
-                Ok(AuditTrackRow {
-                    id: parse_uuid(&id)?,
-                    album_id: parse_uuid(&album_id)?,
-                    disc_number: row.try_get("disc_number").map_err(db_err)?,
-                    track_number: row.try_get("track_number").map_err(db_err)?,
-                    title: row.try_get("title").map_err(db_err)?,
-                    artist: row.try_get("artist").map_err(db_err)?,
-                    duration_ms: row.try_get("duration_ms").map_err(db_err)?,
-                    file_path: row.try_get("file_path").map_err(db_err)?,
-                    file_size_bytes: row.try_get("file_size_bytes").map_err(db_err)?,
-                    file_mtime_unix: row.try_get("file_mtime_unix").map_err(db_err)?,
-                })
-            })
-            .collect()
+        let sql = format!("SELECT {AUDIT_TRACK_COLS} {AUDIT_TRACK_FROM} ORDER BY t.file_path");
+        let rows = sqlx::query(&sql)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(row_to_audit_track).collect()
+    }
+
+    async fn audit_track_rows_page(
+        &self,
+        root_path: Option<&str>,
+        after_id: Option<Uuid>,
+        limit: u32,
+    ) -> CoreResult<Vec<AuditTrackRow>> {
+        // WHERE dinámico con el idiom clauses/binds de `list_issues`; el filtro
+        // de raíz usa dos binds (igualdad + patrón de descendientes, mismo
+        // criterio que `list_tracks_under_root`). El cursor va por `t.id`
+        // (UUID v4 TEXT: orden lexicográfico estable).
+        let mut clauses: Vec<String> = Vec::new();
+        let mut binds: Vec<SqlBind> = Vec::new();
+        if let Some(root) = root_path {
+            push_root_clause(&mut clauses, &mut binds, root);
+        }
+        if let Some(after) = after_id {
+            push_text(&mut clauses, &mut binds, &after.to_string(), |ph| {
+                format!("t.id > {ph}")
+            });
+        }
+        let where_sql = join_where(&clauses);
+        binds.push(SqlBind::Int(i64::from(limit)));
+        let limit_ph = format!("?{}", binds.len());
+        let sql = format!(
+            "SELECT {AUDIT_TRACK_COLS} {AUDIT_TRACK_FROM} {where_sql} \
+             ORDER BY t.id LIMIT {limit_ph}"
+        );
+        let rows = bind_all(sqlx::query(&sql), &binds)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(row_to_audit_track).collect()
+    }
+
+    async fn count_audit_track_rows(&self, root_path: Option<&str>) -> CoreResult<i64> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut binds: Vec<SqlBind> = Vec::new();
+        if let Some(root) = root_path {
+            push_root_clause(&mut clauses, &mut binds, root);
+        }
+        let where_sql = join_where(&clauses);
+        let sql = format!("SELECT COUNT(*) {AUDIT_TRACK_FROM} {where_sql}");
+        let row = bind_all(sqlx::query(&sql), &binds)
+            .fetch_one(self.pool())
+            .await
+            .map_err(db_err)?;
+        row.try_get::<i64, _>(0).map_err(db_err)
     }
 
     async fn audit_album_rows(&self) -> CoreResult<Vec<AuditAlbumRow>> {

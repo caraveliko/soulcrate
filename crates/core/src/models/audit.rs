@@ -107,6 +107,25 @@ pub struct AuditRun {
     pub issues_found: i64,
 }
 
+/// Cursor de reanudación del audit profundo (lote E, spec §2.2).
+///
+/// Se serializa como JSON en `audit_runs.cursor_json` del run pausado;
+/// `latest_deep_cursor` lo devuelve para continuar la cadena (la reanudación
+/// crea un run nuevo que continúa desde `last_track_id`). `processed` y
+/// `errors` son acumulativos de toda la cadena pausa/reanudación.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditDeepCursor {
+    /// Run que produjo este cursor (trazabilidad de la cadena).
+    pub run_id: Uuid,
+    /// Última pista procesada; la paginación continúa con `id > last_track_id`
+    /// (los id son UUID v4 TEXT: orden lexicográfico estable).
+    pub last_track_id: Uuid,
+    /// Pistas procesadas hasta ahora (acumulativo entre runs de la cadena).
+    pub processed: u64,
+    /// Errores por fichero coleccionados hasta ahora (nunca abortan el run).
+    pub errors: Vec<String>,
+}
+
 /// Filtros + paginación para listar incidencias.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AuditIssueFilter {
@@ -211,5 +230,19 @@ mod tests {
         assert_eq!(EntityKind::Album.as_str(), "album");
         assert_eq!(AuditMode::Instant.as_str(), "instant");
         assert_eq!(AuditMode::Deep.as_str(), "deep");
+    }
+
+    #[test]
+    fn audit_deep_cursor_serde_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let cursor = AuditDeepCursor {
+            run_id: Uuid::new_v4(),
+            last_track_id: Uuid::new_v4(),
+            processed: 15,
+            errors: vec!["/music/x.flac: no se puede leer".to_string()],
+        };
+        let json = serde_json::to_string(&cursor)?;
+        let back: AuditDeepCursor = serde_json::from_str(&json)?;
+        assert_eq!(cursor, back);
+        Ok(())
     }
 }

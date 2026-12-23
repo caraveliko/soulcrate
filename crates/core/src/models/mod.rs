@@ -9,8 +9,8 @@ mod soulseek;
 mod tags;
 
 pub use audit::{
-    AuditAlbumRow, AuditIssueFilter, AuditMode, AuditRun, AuditSeverity, AuditTrackRow, EntityKind,
-    IssueStatus, TagIssue,
+    AuditAlbumRow, AuditDeepCursor, AuditIssueFilter, AuditMode, AuditRun, AuditSeverity,
+    AuditTrackRow, EntityKind, IssueStatus, TagIssue,
 };
 pub use converter::{
     ConversionJob, ConversionProfile, ConversionReport, CueSheet, CueTrack, IntegrityReport,

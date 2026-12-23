@@ -258,6 +258,20 @@ pub trait SoulseekClient: Send + Sync {
 #[async_trait]
 pub trait AuditRepository: Send + Sync {
     async fn audit_track_rows(&self) -> CoreResult<Vec<AuditTrackRow>>;
+    /// Página de pistas ordenada por `id` (UUID v4 TEXT: orden lexicográfico
+    /// estable) para el audit profundo incremental (lote E, spec §2.2).
+    /// `root_path` filtra a los álbumes cuya raíz es esa ruta o descendiente
+    /// (`None` = toda la biblioteca); `after_id` es el cursor de reanudación
+    /// (`id > after_id`); `limit` fija el tamaño del lote.
+    async fn audit_track_rows_page(
+        &self,
+        root_path: Option<&str>,
+        after_id: Option<Uuid>,
+        limit: u32,
+    ) -> CoreResult<Vec<AuditTrackRow>>;
+    /// Número total de pistas bajo `root_path` (`None` = toda la biblioteca);
+    /// denominador del evento `AuditProgress`.
+    async fn count_audit_track_rows(&self, root_path: Option<&str>) -> CoreResult<i64>;
     async fn audit_album_rows(&self) -> CoreResult<Vec<AuditAlbumRow>>;
     /// Inserta por fingerprint; si ya existe y estaba `resolved`, la reabre.
     /// Devuelve true si la incidencia es nueva (insert).

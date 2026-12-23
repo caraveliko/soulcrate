@@ -394,3 +394,101 @@ async fn audit_rows_project_library_tables() -> Result<(), Box<dyn std::error::E
     assert_eq!(albums[0].root_path, "/music/audit-rows");
     Ok(())
 }
+
+/// Siembra un álbum (root único) con una pista de ids deterministas para
+/// probar la paginación por cursor (`id` TEXT ordenable lexicográficamente).
+async fn seed_page_track(
+    db: &SqliteDb,
+    album_u128: u128,
+    track_u128: u128,
+    album_root: &str,
+) -> Result<(Uuid, Uuid), Box<dyn std::error::Error>> {
+    let album_id = Uuid::from_u128(album_u128);
+    let track_id = Uuid::from_u128(track_u128);
+    sqlx::query(
+        "INSERT INTO albums (id, album_artist, title, normalized_key, format, is_lossless, root_path) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .bind(album_id.to_string())
+    .bind("Portishead")
+    .bind(format!("Dummy {album_u128}"))
+    .bind(format!("portishead::dummy-{album_u128}"))
+    .bind("FLAC")
+    .bind(1)
+    .bind(album_root)
+    .execute(db.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO tracks (id, album_id, title, artist, duration_ms, file_path, \
+         file_size_bytes, file_mtime_unix, xxh3_hash, codec, is_lossless, sample_rate_hz) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )
+    .bind(track_id.to_string())
+    .bind(album_id.to_string())
+    .bind("Mysterons")
+    .bind("Portishead")
+    .bind(240_000i64)
+    .bind(format!("{album_root}/01 - Mysterons.flac"))
+    .bind(25_000_000i64)
+    .bind(1_700_000_000i64)
+    .bind(format!("hash-page-{track_u128}"))
+    .bind("flac")
+    .bind(1)
+    .bind(44_100i64)
+    .execute(db.pool())
+    .await?;
+    Ok((album_id, track_id))
+}
+
+#[tokio::test]
+async fn audit_track_rows_page_cursor_and_root_filter() -> Result<(), Box<dyn std::error::Error>> {
+    let db = SqliteDb::connect_in_memory().await?;
+    let (_, t1) = seed_page_track(&db, 0x101, 0x10, "/music/page/album-1").await?;
+    let (_, t2) = seed_page_track(&db, 0x102, 0x20, "/music/page/album-2").await?;
+    let (_, t3) = seed_page_track(&db, 0x103, 0x30, "/music/page/album-2/cd1").await?;
+    let (_, t4) = seed_page_track(&db, 0x104, 0x40, "/music/other/album-1").await?;
+
+    // Sin filtro de raíz: todas, ordenadas por id (orden lexicográfico estable).
+    let all = db.audit_track_rows_page(None, None, 10).await?;
+    let ids: Vec<Uuid> = all.iter().map(|t| t.id).collect();
+    let mut sorted = ids.clone();
+    sorted.sort_by_key(Uuid::to_string);
+    assert_eq!(ids, sorted);
+    assert_eq!(ids.len(), 4);
+
+    // Filtro por raíz: la propia ruta y sus descendientes.
+    let under_page = db
+        .audit_track_rows_page(Some("/music/page"), None, 10)
+        .await?;
+    let page_ids: Vec<Uuid> = under_page.iter().map(|t| t.id).collect();
+    assert!(page_ids.contains(&t1) && page_ids.contains(&t2) && page_ids.contains(&t3));
+    assert!(!page_ids.contains(&t4));
+
+    // Cursor `after_id` + límite: recorrido página a página sin solapes.
+    let first = db.audit_track_rows_page(None, None, 1).await?;
+    assert_eq!(first.len(), 1);
+    let second = db.audit_track_rows_page(None, Some(first[0].id), 1).await?;
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0].id, first[0].id);
+    let rest = db
+        .audit_track_rows_page(None, Some(second[0].id), 10)
+        .await?;
+    assert_eq!(rest.len(), 2);
+    let exhausted = db.audit_track_rows_page(None, Some(rest[1].id), 10).await?;
+    assert_eq!(exhausted, [] as [soulcrate_core::AuditTrackRow; 0]);
+
+    // El cursor combinado con la raíz también respeta el filtro.
+    let page_after_t1 = db
+        .audit_track_rows_page(Some("/music/page"), Some(t1), 10)
+        .await?;
+    let after_ids: Vec<Uuid> = page_after_t1.iter().map(|t| t.id).collect();
+    assert!(after_ids.contains(&t2) && after_ids.contains(&t3));
+    assert!(!after_ids.contains(&t4));
+
+    // Recuento total y por raíz (denominador de AuditProgress).
+    assert_eq!(db.count_audit_track_rows(None).await?, 4);
+    assert_eq!(db.count_audit_track_rows(Some("/music/page")).await?, 3);
+    assert_eq!(db.count_audit_track_rows(Some("/music/other")).await?, 1);
+    assert_eq!(db.count_audit_track_rows(Some("/music/missing")).await?, 0);
+    Ok(())
+}
