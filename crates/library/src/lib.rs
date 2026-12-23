@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod audit;
 pub mod covers;
 pub mod format_expr;
 pub mod fs_ops;
@@ -12,6 +13,7 @@ pub mod tag_editor;
 pub mod template;
 
 pub use actions::preview_actions;
+pub use audit::TagAudit;
 pub use covers::CoverCache;
 pub use format_expr::{evaluate_format, match_filename_pattern};
 pub use fs_ops::{atomic_move, compute_xxh3_file, compute_xxh3_sampled, copy_verify_and_swap};
