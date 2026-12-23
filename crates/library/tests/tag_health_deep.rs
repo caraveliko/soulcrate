@@ -387,3 +387,87 @@ async fn run_deep_resuelve_stale_al_limpiar_el_fichero() -> Result<(), Box<dyn s
     assert_eq!(resolved[0].entity_id, Uuid::from_u128(2));
     Ok(())
 }
+
+#[tokio::test]
+async fn r09_propone_y_previsualiza_valor_limpio() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let seeded = seed(&dir).await?;
+    let (audit, _bus) = build_audit(&seeded.db);
+
+    audit
+        .run_deep(Some(&seeded.root), None, CancellationToken::new(), 10)
+        .await?;
+
+    // Incidencia R09 de la pista 2 (GENRE con mojibake) → propose → preview.
+    let r09 = open_issues(&seeded.db)
+        .await?
+        .into_iter()
+        .find(|i| i.rule_id == "R09" && i.entity_id == Uuid::from_u128(2))
+        .ok_or("se esperaba R09 en la pista 2")?;
+
+    let proposal_id = audit.propose_fix(&[r09.id]).await?;
+    let preview = audit.preview_fix(proposal_id).await?;
+    assert_eq!(preview.file_count, 1);
+    assert_eq!(preview.items.len(), 1);
+    let change = preview.items[0]
+        .changes
+        .iter()
+        .find(|c| c.field == "GENRE")
+        .ok_or("se esperaba cambio en GENRE")?;
+    assert_eq!(change.before.as_deref(), Some("M\u{c3}\u{ba}sica"));
+    assert_eq!(change.after.as_deref(), Some("Música"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn r07_y_r10_solo_informan_sin_parches() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let seeded = seed(&dir).await?;
+    let db = &seeded.db;
+    let (audit, _bus) = build_audit(db);
+
+    // R07: duración desviada de la pista 4 (audit profundo).
+    audit
+        .run_deep(Some(&seeded.root), None, CancellationToken::new(), 10)
+        .await?;
+    let r07 = open_issues(db)
+        .await?
+        .into_iter()
+        .find(|i| i.rule_id == "R07")
+        .ok_or("se esperaba R07")?;
+
+    // R10: segundo álbum con variante de case/espacios de la misma clave
+    // (instantáneo; `normalized_key` distinto para no activar R06).
+    let mut dup = album(&format!("{}/dup", seeded.root));
+    dup.id = Uuid::from_u128(901);
+    dup.album_artist = " test artist ".to_string();
+    dup.title = "Deep  Album".to_string();
+    dup.normalized_key = "otra::clave".to_string();
+    db.upsert_album(&dup, &[] as &[Track], &[] as &[Tag])
+        .await?;
+    audit.run_instant().await?;
+    let r10: Vec<TagIssue> = open_issues(db)
+        .await?
+        .into_iter()
+        .filter(|i| i.rule_id == "R10")
+        .collect();
+    assert_eq!(r10.len(), 2);
+
+    // propose_fix sobre R07 + R10: sin parches (solo informan; la decisión de
+    // fusión de duplicados y la duración etiquetada no son corrección mecánica).
+    let mut ids: Vec<Uuid> = r10.iter().map(|i| i.id).collect();
+    ids.push(r07.id);
+    let proposal_id = audit.propose_fix(&ids).await?;
+    let (_, patches_json) = db.load_proposal(proposal_id).await?;
+    let patches: Vec<(PathBuf, BTreeMap<String, String>)> = serde_json::from_str(&patches_json)?;
+    assert_eq!(patches, [] as [(PathBuf, BTreeMap<String, String>); 0]);
+
+    // Preview de la propuesta vacía → InvalidInput.
+    let err = audit
+        .preview_fix(proposal_id)
+        .await
+        .err()
+        .ok_or("preview_fix debía fallar con la propuesta vacía")?;
+    assert!(matches!(err, soulcrate_core::CoreError::InvalidInput(_)));
+    Ok(())
+}

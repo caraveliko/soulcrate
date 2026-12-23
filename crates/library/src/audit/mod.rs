@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Reglas evaluadas por `run_instant` (dedup y stale-resolution por regla).
-const INSTANT_RULES: [&str; 7] = ["R01", "R02", "R03", "R04", "R05", "R06", "R08"];
+const INSTANT_RULES: [&str; 8] = ["R01", "R02", "R03", "R04", "R05", "R06", "R08", "R10"];
 
 /// Reglas evaluadas por `run_deep` (stale-resolution al completar el run).
 const DEEP_RULES: [&str; 2] = ["R07", "R09"];
@@ -192,6 +192,7 @@ impl TagAudit {
         hits.extend(rules::r05_artist_mismatch(&tracks, &albums));
         hits.extend(rules::r06_duplicate_albums(&albums));
         hits.extend(rules::r08_whitespace_instant(&tracks, &albums));
+        hits.extend(rules::r10_duplicate_album_keys(&albums));
 
         let mut new_count = 0i64;
         for hit in &hits {
@@ -455,14 +456,19 @@ impl TagAudit {
     /// fixers con precedencia (spec §4.3) y persiste el resultado.
     ///
     /// Reglas con fixer en fase 1:
-    /// - R08 (espacios): lee el fichero afectado y aplica `fixers::fix_text`.
+    /// - R08 (espacios instantáneos): lee el fichero afectado y aplica
+    ///   `fixers::fix_text` al campo de la evidencia.
+    /// - R09 (mojibake/espacios profundos, lote E): igual que R08, con la
+    ///   clave de tag ya resuelta en la evidencia (campos que la BD no
+    ///   almacena incluidos).
     /// - R04 (numeración): desde el nombre de fichero, solo si el parseo es
     ///   inequívoco para TODAS las pistas del (álbum, disco).
     ///
     /// Sin fixer mecánico (se ignoran en la propuesta): R01/R02/R03/R05/R06
     /// — la identidad llega con Discogs en fase 2; el resto es edición
-    /// manual. R07/R10 existen en el audit profundo (lote E): ver hueco en
-    /// el `match`.
+    /// manual. R07 (duración real vs etiquetada) y R10 (álbumes duplicados
+    /// por clave normalizada) SOLO INFORMAN: ver ramas documentadas del
+    /// `match`.
     pub async fn propose_fix(&self, issue_ids: &[Uuid]) -> CoreResult<Uuid> {
         if issue_ids.is_empty() {
             return Err(CoreError::InvalidInput(
@@ -485,24 +491,29 @@ impl TagAudit {
 
         let tracks = self.repo.audit_track_rows().await?;
 
-        // Objetivos por regla: campos de texto a limpiar (R08) y grupos de
-        // numeración (álbum, disco) con R04.
-        let mut text_targets: BTreeMap<PathBuf, BTreeSet<&'static str>> = BTreeMap::new();
+        // Objetivos por regla: campos de texto a limpiar (R08/R09) y grupos de
+        // numeración (álbum, disco) con R04. Las claves de tag son dinámicas
+        // (String) porque R09 cubre cualquier campo de `extended_tags`.
+        let mut text_targets: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let mut numbering_groups: BTreeSet<(Uuid, i64)> = BTreeSet::new();
         for issue in &issues {
             match issue.rule_id.as_str() {
                 "R08" => collect_text_targets(issue, &tracks, &mut text_targets),
+                "R09" => collect_r09_targets(issue, &mut text_targets),
                 "R04" => {
                     if let Some(group) = numbering_group(issue) {
                         numbering_groups.insert(group);
                     }
                 }
-                // Hueco documentado (lote E): R07 (mojibake profundo) se
-                // fusionará aquí como texto con PRIO_TEXT usando su propia
-                // evidencia, y R10 (nombre↔tag) no propondrá en fase 1
-                // (spec §3: solo informativo). R01/R02/R03/R05/R06 no tienen
-                // fixer mecánico en fase 1 (spec §4.1): la identidad llega
-                // con Discogs en fase 2 y el resto es edición manual.
+                // R07 (duración real vs etiquetada) SOLO INFORMA: la duración
+                // no es un tag parcheable aquí (la manda el audio real;
+                // corregirla pasa por re-escanear o retag manual con fuente).
+                // R10 (álbumes duplicados por clave normalizada) SOLO INFORMA
+                // (spec §3): la fusión/descarte de duplicados es decisión
+                // humana (ediciones, formatos, carátulas).
+                // R01/R02/R03/R05/R06 no tienen fixer mecánico en fase 1
+                // (spec §4.1): la identidad llega con Discogs en fase 2 y el
+                // resto es edición manual.
                 _ => {}
             }
         }
@@ -589,7 +600,7 @@ impl TagAudit {
     /// el campo, y los valores ya limpios, se omiten.
     fn text_proposals(
         &self,
-        targets: &BTreeMap<PathBuf, BTreeSet<&'static str>>,
+        targets: &BTreeMap<PathBuf, BTreeSet<String>>,
     ) -> CoreResult<Vec<Proposal>> {
         if targets.is_empty() {
             return Ok(Vec::new());
@@ -602,11 +613,11 @@ impl TagAudit {
                 continue;
             };
             for key in keys {
-                let Some(value) = rec.extended_tags.get(*key).map(|v| v.join("; ")) else {
+                let Some(value) = rec.extended_tags.get(key).map(|v| v.join("; ")) else {
                     continue;
                 };
                 if let Some(clean) = fixers::fix_text(&value) {
-                    out.push((rec.file_path.clone(), (*key).to_string(), PRIO_TEXT, clean));
+                    out.push((rec.file_path.clone(), key.clone(), PRIO_TEXT, clean));
                 }
             }
         }
@@ -633,7 +644,7 @@ fn r08_tag_key(kind: EntityKind, field: Option<&str>) -> Option<&'static str> {
 fn collect_text_targets(
     issue: &TagIssue,
     tracks: &[AuditTrackRow],
-    targets: &mut BTreeMap<PathBuf, BTreeSet<&'static str>>,
+    targets: &mut BTreeMap<PathBuf, BTreeSet<String>>,
 ) {
     let Ok(evidence) = serde_json::from_str::<serde_json::Value>(&issue.evidence_json) else {
         return;
@@ -649,8 +660,30 @@ fn collect_text_targets(
         targets
             .entry(PathBuf::from(&t.file_path))
             .or_default()
-            .insert(tag_key);
+            .insert(tag_key.to_string());
     }
+}
+
+/// R09 (lote E) → fichero y clave de tag directamente desde la evidencia:
+/// la regla ya leyó el fichero y guardó `{field, value, file_path}` con la
+/// clave tal cual la devuelve `read_extended_tags` (la misma que acepta
+/// `apply_tag_patch`), sin necesidad del mapa `r08_tag_key` ni de filas de BD.
+fn collect_r09_targets(issue: &TagIssue, targets: &mut BTreeMap<PathBuf, BTreeSet<String>>) {
+    let Ok(evidence) = serde_json::from_str::<serde_json::Value>(&issue.evidence_json) else {
+        return;
+    };
+    let (Some(field), Some(file_path)) = (
+        evidence.get("field").and_then(serde_json::Value::as_str),
+        evidence
+            .get("file_path")
+            .and_then(serde_json::Value::as_str),
+    ) else {
+        return;
+    };
+    targets
+        .entry(PathBuf::from(file_path))
+        .or_default()
+        .insert(field.to_string());
 }
 
 /// (álbum, disco) de una incidencia R04 a partir de su evidencia.

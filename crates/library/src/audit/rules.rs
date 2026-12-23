@@ -250,6 +250,67 @@ pub fn r08_whitespace_instant(tracks: &[AuditTrackRow], albums: &[AuditAlbumRow]
     hits
 }
 
+/// Colapso de espacios: trim + espacios interiores múltiples → uno solo.
+fn normalize_collapse(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Normalización de artista para claves de comparación (R10):
+/// lowercase + trim + colapso de espacios. Helper puro.
+#[must_use]
+pub fn normalize_artist(s: &str) -> String {
+    normalize_collapse(s).to_lowercase()
+}
+
+/// Normalización de título para claves de comparación (R10):
+/// lowercase + trim + colapso de espacios. Helper puro.
+#[must_use]
+pub fn normalize_title(s: &str) -> String {
+    normalize_collapse(s).to_lowercase()
+}
+
+/// R10: álbumes duplicados por clave normalizada `album_artist` + `title`
+/// (info, instantáneo). SOLO INFORMA: no tiene fixer mecánico porque la
+/// decisión de fusionar/descartar duplicados es humana (hay que comparar
+/// ediciones, formatos y carátulas). Complementa a R06 (mismo
+/// `normalized_key` del escáner en raíces distintas) capturando además las
+/// variantes de case/espacios, en la misma raíz o en raíces distintas.
+#[must_use]
+pub fn r10_duplicate_album_keys(albums: &[AuditAlbumRow]) -> Vec<RuleHit> {
+    let mut by_key: BTreeMap<(String, String), Vec<&AuditAlbumRow>> = BTreeMap::new();
+    for a in albums {
+        by_key
+            .entry((normalize_artist(&a.album_artist), normalize_title(&a.title)))
+            .or_default()
+            .push(a);
+    }
+    let mut hits = Vec::new();
+    for ((artist_key, title_key), group) in by_key {
+        if group.len() < 2 {
+            continue;
+        }
+        let duplicate_ids: Vec<String> = group.iter().map(|a| a.id.to_string()).collect();
+        for a in group {
+            hits.push(RuleHit {
+                rule_id: "R10",
+                severity: AuditSeverity::Info,
+                entity_kind: EntityKind::Album,
+                entity_id: a.id,
+                observed: format!("{}:{artist_key}:{title_key}", a.id),
+                evidence: serde_json::json!({
+                    "album_artist": a.album_artist,
+                    "title": a.title,
+                    "artist_key": artist_key,
+                    "title_key": title_key,
+                    "duplicate_ids": duplicate_ids,
+                    "root_path": a.root_path,
+                }),
+            });
+        }
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,5 +731,77 @@ mod tests {
             "/music/a",
         )];
         assert_eq!(r08_whitespace_instant(&tracks, &albums), [] as [RuleHit; 0]);
+    }
+
+    #[test]
+    fn normalize_helpers_lowercase_trim_and_collapse() {
+        assert_eq!(normalize_artist("  Portishead "), "portishead");
+        assert_eq!(normalize_artist("Massive   Attack"), "massive attack");
+        assert_eq!(normalize_title("  Dummy "), "dummy");
+        assert_eq!(normalize_title("Mezzanine  Deluxe"), "mezzanine deluxe");
+        // Variantes de case/espacios convergen en la misma clave.
+        assert_eq!(
+            normalize_artist("PORTISHEAD"),
+            normalize_artist("  portishead  ")
+        );
+        assert_eq!(normalize_title("DUMMY"), normalize_title("dummy"));
+    }
+
+    #[test]
+    fn r10_flags_albums_with_same_normalized_artist_title() {
+        let a = Uuid::from_u128(50);
+        let b = Uuid::from_u128(51);
+        let c = Uuid::from_u128(52);
+        let albums = vec![
+            album_row(a, "Portishead", "Dummy", Some(1994), None, None, "/music/a"),
+            // Variante de case/espacios de la misma clave → duplicado.
+            album_row(b, "  portishead", "Dummy  ", None, None, None, "/music/a2"),
+            // Clave distinta → no entra.
+            album_row(
+                c,
+                "Massive Attack",
+                "Mezzanine",
+                Some(1998),
+                None,
+                None,
+                "/music/c",
+            ),
+        ];
+        let hits = r10_duplicate_album_keys(&albums);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.rule_id == "R10"));
+        assert!(hits.iter().all(|h| h.severity == AuditSeverity::Info));
+        assert!(hits.iter().all(|h| h.entity_kind == EntityKind::Album));
+        let ids: Vec<Uuid> = hits.iter().map(|h| h.entity_id).collect();
+        assert!(ids.contains(&a) && ids.contains(&b));
+        // La evidencia lista los ids duplicados (para la revisión humana).
+        let duplicates = hits[0]
+            .evidence
+            .get("duplicate_ids")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        assert_eq!(duplicates, 2);
+    }
+
+    #[test]
+    fn r10_ignores_unique_albums() {
+        let a = Uuid::from_u128(50);
+        let b = Uuid::from_u128(51);
+        let albums = vec![
+            album_row(a, "Portishead", "Dummy", Some(1994), None, None, "/music/a"),
+            album_row(
+                b,
+                "Portishead",
+                "Different Title",
+                None,
+                None,
+                None,
+                "/music/b",
+            ),
+        ];
+        assert_eq!(r10_duplicate_album_keys(&albums), [] as [RuleHit; 0]);
+
+        // Un solo álbum tampoco es duplicado.
+        assert_eq!(r10_duplicate_album_keys(&albums[..1]), [] as [RuleHit; 0]);
     }
 }
