@@ -38,8 +38,8 @@ pub use models::{
     UndoReport, UploadStatus, UserDirectoryTree, YearCount, normalize_key, normalize_library_root,
 };
 pub use ports::{
-    AudioConverter, AudioPlayer, DiscogsClient, FileOrganizer, LibraryRepository, MetadataStore,
-    ReleaseMatcher, SoulseekClient,
+    AudioConverter, AudioPlayer, AuditRepository, DiscogsClient, FileOrganizer, LibraryRepository,
+    MetadataStore, ReleaseMatcher, SoulseekClient,
 };
 
 #[cfg(test)]

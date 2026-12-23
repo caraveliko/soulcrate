@@ -1,12 +1,13 @@
 use crate::error::CoreResult;
 use crate::models::{
-    Album, AlbumImportSpec, AlbumWithTracks, AudioFileMetadata, ConversionJob, ConversionReport,
-    DiscogsRelease, DiscogsSearchQuery, DiscogsSearchResult, DuplicatePolicy, EditableTags,
-    ImportOutcome, IntegrityReport, LibraryRoot, LocalAlbumFingerprint, MatchDecision,
-    MatchScoreBreakdown, MovedFileReceipt, MutationFileRecord, MutationPlanRecord,
-    PathTemplateContext, PlayableTrack, PlayerSnapshot, ReplayGainMode, ScanRun, SearchHit,
-    SoulseekChatMessage, SoulseekContact, SoulseekCredentials, SoulseekRoom, SoulseekRoomMessage,
-    SoulseekRoomSummary, SoulseekUpload, Tag, Track, UserDirectoryTree,
+    Album, AlbumImportSpec, AlbumWithTracks, AudioFileMetadata, AuditAlbumRow, AuditIssueFilter,
+    AuditRun, AuditTrackRow, ConversionJob, ConversionReport, DiscogsRelease, DiscogsSearchQuery,
+    DiscogsSearchResult, DuplicatePolicy, EditableTags, ImportOutcome, IntegrityReport,
+    IssueStatus, LibraryRoot, LocalAlbumFingerprint, MatchDecision, MatchScoreBreakdown,
+    MovedFileReceipt, MutationFileRecord, MutationPlanRecord, PathTemplateContext, PlayableTrack,
+    PlayerSnapshot, ReplayGainMode, ScanRun, SearchHit, SoulseekChatMessage, SoulseekContact,
+    SoulseekCredentials, SoulseekRoom, SoulseekRoomMessage, SoulseekRoomSummary, SoulseekUpload,
+    Tag, TagIssue, Track, UserDirectoryTree,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -251,4 +252,37 @@ pub trait SoulseekClient: Send + Sync {
     async fn list_rooms(&self) -> CoreResult<Vec<SoulseekRoom>>;
     async fn list_room_directory(&self) -> CoreResult<Vec<SoulseekRoomSummary>>;
     async fn refresh_room_directory(&self) -> CoreResult<()>;
+}
+
+/// 9. Persistencia de la auditoría de salud de tags (spec 2026-12-23).
+#[async_trait]
+pub trait AuditRepository: Send + Sync {
+    async fn audit_track_rows(&self) -> CoreResult<Vec<AuditTrackRow>>;
+    async fn audit_album_rows(&self) -> CoreResult<Vec<AuditAlbumRow>>;
+    /// Inserta por fingerprint; si ya existe y estaba `resolved`, la reabre.
+    /// Devuelve true si la incidencia es nueva (insert).
+    async fn upsert_issue(&self, issue: &TagIssue) -> CoreResult<bool>;
+    /// (id, fingerprint) de las incidencias `open` de una regla.
+    async fn open_fingerprints(&self, rule_id: &str) -> CoreResult<Vec<(Uuid, String)>>;
+    async fn resolve_issues(&self, ids: &[Uuid]) -> CoreResult<()>;
+    async fn list_issues(&self, filter: &AuditIssueFilter) -> CoreResult<Vec<TagIssue>>;
+    async fn get_issues(&self, ids: &[Uuid]) -> CoreResult<Vec<TagIssue>>;
+    async fn set_issue_status(
+        &self,
+        id: Uuid,
+        status: IssueStatus,
+        reason: Option<&str>,
+    ) -> CoreResult<()>;
+    async fn create_audit_run(&self, run: &AuditRun) -> CoreResult<()>;
+    async fn update_audit_run(&self, run: &AuditRun) -> CoreResult<()>;
+    async fn get_audit_run(&self, id: Uuid) -> CoreResult<AuditRun>;
+    /// `cursor_json` del último run deep finalizado o pausado (para reanudar).
+    async fn latest_deep_cursor(&self) -> CoreResult<Option<String>>;
+    async fn save_proposal(
+        &self,
+        id: Uuid,
+        issue_ids: &[Uuid],
+        patches_json: &str,
+    ) -> CoreResult<()>;
+    async fn load_proposal(&self, id: Uuid) -> CoreResult<(Vec<Uuid>, String)>;
 }
