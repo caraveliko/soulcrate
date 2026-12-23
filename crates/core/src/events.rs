@@ -196,4 +196,54 @@ pub enum AppEvent {
         component: String,
         message: String,
     },
+
+    // --- Tag health audit ---
+    /// Progreso del audit profundo (lote E): se emite al final de cada lote de
+    /// ficheros, en la pausa (cancelación) y en la finalización del run.
+    /// `processed` es acumulativo de la cadena pausa/reanudación; `total` es el
+    /// número de pistas en el alcance del run; `issues_found` cuenta las
+    /// incidencias nuevas del run actual.
+    AuditProgress {
+        run_id: Uuid,
+        processed: usize,
+        total: usize,
+        issues_found: usize,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppEvent, EventBus};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn audit_progress_se_publica_y_serializa() -> Result<(), Box<dyn std::error::Error>> {
+        let bus = EventBus::new(8);
+        let mut rx = bus.subscribe();
+        let run_id = Uuid::new_v4();
+        bus.publish(AppEvent::AuditProgress {
+            run_id,
+            processed: 12,
+            total: 340,
+            issues_found: 3,
+        });
+
+        let received = rx.recv().await?;
+        assert_eq!(
+            received,
+            AppEvent::AuditProgress {
+                run_id,
+                processed: 12,
+                total: 340,
+                issues_found: 3,
+            }
+        );
+
+        // Round-trip serde (el frontend consume el evento como JSON).
+        let json = serde_json::to_string(&received)?;
+        assert!(json.contains("AuditProgress"));
+        let back: AppEvent = serde_json::from_str(&json)?;
+        assert_eq!(back, received);
+        Ok(())
+    }
 }
