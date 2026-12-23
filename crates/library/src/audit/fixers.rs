@@ -1,2 +1,174 @@
 //! Fixers mecánicos de confianza alta (lote C). Ninguno escribe: producen
 //! valores propuestos para el flujo preview → aprobación → apply.
+
+/// Mapa cp1252 de bytes altos (0x80–0x9F) a su carácter Unicode. El resto de
+/// bytes coincide con latin1 (U+0000–U+00FF).
+const CP1252_HIGH: &[(char, u8)] = &[
+    ('\u{20AC}', 0x80),
+    ('\u{201A}', 0x82),
+    ('\u{192}', 0x83),
+    ('\u{201E}', 0x84),
+    ('\u{2026}', 0x85),
+    ('\u{2020}', 0x86),
+    ('\u{2021}', 0x87),
+    ('\u{2C6}', 0x88),
+    ('\u{2030}', 0x89),
+    ('\u{160}', 0x8A),
+    ('\u{2039}', 0x8B),
+    ('\u{152}', 0x8C),
+    ('\u{17D}', 0x8E),
+    ('\u{2018}', 0x91),
+    ('\u{2019}', 0x92),
+    ('\u{201C}', 0x93),
+    ('\u{201D}', 0x94),
+    ('\u{2022}', 0x95),
+    ('\u{2013}', 0x96),
+    ('\u{2014}', 0x97),
+    ('\u{2DC}', 0x98),
+    ('\u{2122}', 0x99),
+    ('\u{161}', 0x9A),
+    ('\u{203A}', 0x9B),
+    ('\u{153}', 0x9C),
+    ('\u{17E}', 0x9E),
+    ('\u{178}', 0x9F),
+];
+
+fn char_to_byte(c: char) -> Option<u8> {
+    let u = u32::from(c);
+    if u <= 0xFF {
+        return u8::try_from(u).ok();
+    }
+    CP1252_HIGH.iter().find(|(ch, _)| *ch == c).map(|(_, b)| *b)
+}
+
+fn byte_to_char(b: u8) -> char {
+    CP1252_HIGH
+        .iter()
+        .find(|(_, byte)| *byte == b)
+        .map_or_else(|| char::from(b), |(ch, _)| *ch)
+}
+
+/// Decodifica mojibake UTF-8-leído-como-latin1/cp1252 (spec §3 R07).
+///
+/// Solo devuelve `Some` si el round-trip reproduce EXACTAMENTE la entrada
+/// (requisito de seguridad): re-codificar el resultado debe devolver el
+/// string original byte a byte. Si algún carácter no es mapeable, el
+/// resultado no es UTF-8 válido o no hay cambio, devuelve `None`.
+#[must_use]
+pub fn fix_mojibake(s: &str) -> Option<String> {
+    let bytes: Option<Vec<u8>> = s.chars().map(char_to_byte).collect();
+    let bytes = bytes?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    if decoded == s {
+        return None;
+    }
+    let roundtrip: String = decoded
+        .as_bytes()
+        .iter()
+        .map(|b| byte_to_char(*b))
+        .collect();
+    if roundtrip == s { Some(decoded) } else { None }
+}
+
+/// Trim + colapso de espacios interiores múltiples (spec §3 R08).
+/// Devuelve `None` si el valor ya está limpio.
+#[must_use]
+pub fn fix_whitespace(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let mut collapsed = String::with_capacity(trimmed.len());
+    let mut prev_space = false;
+    for c in trimmed.chars() {
+        if c == ' ' {
+            if !prev_space {
+                collapsed.push(' ');
+            }
+            prev_space = true;
+        } else {
+            collapsed.push(c);
+            prev_space = false;
+        }
+    }
+    if collapsed == s {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+/// Composición para un campo de texto: primero mojibake, luego espacios
+/// (precedencia del spec §4.3: mojibake > espacios). Devuelve `None` si el
+/// valor ya está limpio.
+#[must_use]
+pub fn fix_text(s: &str) -> Option<String> {
+    let demojibaked = fix_mojibake(s).unwrap_or_else(|| s.to_string());
+    fix_whitespace(&demojibaked).or_else(|| {
+        if demojibaked == s {
+            None
+        } else {
+            Some(demojibaked)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fix_mojibake, fix_text, fix_whitespace};
+
+    #[test]
+    fn mojibake_decodes_utf8_read_as_latin1() {
+        assert_eq!(fix_mojibake("MÃºsica").as_deref(), Some("Música"));
+        assert_eq!(fix_mojibake("BjÃ¶rk").as_deref(), Some("Björk"));
+        assert_eq!(fix_mojibake("CafÃ© Tacvba").as_deref(), Some("Café Tacvba"));
+    }
+
+    #[test]
+    fn mojibake_rejects_clean_unmappable_and_ascii() {
+        // Ya es UTF-8 correcto: la decodificación inversa no es válida.
+        assert_eq!(fix_mojibake("Música"), None);
+        // Chars > 0xFF no mapeables a latin1/cp1252.
+        assert_eq!(fix_mojibake("日本語"), None);
+        // Vacío y ASCII puro: sin cambio posible.
+        assert_eq!(fix_mojibake(""), None);
+        assert_eq!(fix_mojibake("Portishead"), None);
+    }
+
+    #[test]
+    fn mojibake_decodes_cp1252_high_range() {
+        // "—" (U+2014) = bytes UTF-8 E2 80 94 leídos como cp1252: â + € + ”
+        assert_eq!(
+            fix_mojibake("â\u{20AC}\u{201D}").as_deref(),
+            Some("\u{2014}")
+        );
+    }
+
+    #[test]
+    fn mojibake_rejects_when_roundtrip_is_not_exact() {
+        // "Â" + U+0080 decodifica a U+0080, pero al re-codificar 0x80 la
+        // tabla cp1252 devuelve '€': el round-trip no reproduce la entrada
+        // → rechazado (requisito de seguridad del spec §3 R07).
+        assert_eq!(fix_mojibake("Â\u{80}"), None);
+    }
+
+    #[test]
+    fn whitespace_trims_and_collapses() {
+        assert_eq!(
+            fix_whitespace("  Hola  Mundo  ").as_deref(),
+            Some("Hola Mundo")
+        );
+        assert_eq!(fix_whitespace("Titulo ").as_deref(), Some("Titulo"));
+        assert_eq!(fix_whitespace(" Titulo").as_deref(), Some("Titulo"));
+        // Valor ya limpio → None.
+        assert_eq!(fix_whitespace("Titulo"), None);
+        assert_eq!(fix_whitespace(""), None);
+    }
+
+    #[test]
+    fn text_composes_mojibake_then_whitespace() {
+        assert_eq!(fix_text("  MÃºsica  ").as_deref(), Some("Música"));
+        assert_eq!(fix_text("MÃºsica").as_deref(), Some("Música"));
+        assert_eq!(fix_text("  Hola  ").as_deref(), Some("Hola"));
+        assert_eq!(fix_text("Limpio"), None);
+        // Sin mojibake posible ni espacios basura → ninguna propuesta.
+        assert_eq!(fix_text("日本語"), None);
+    }
+}
