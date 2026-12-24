@@ -23,6 +23,7 @@
   import GenrePicker from "./library/GenrePicker.svelte";
   import GenresView from "./library/GenresView.svelte";
   import GroupedAlbumsView from "./library/GroupedAlbumsView.svelte";
+  import { codecLabel, isLosslessCodec } from "./library/codecs";
   import {
     markAlbumCoverBroken,
     markAlbumCoverUpdated,
@@ -870,7 +871,7 @@
             <th>Fav.</th>
             <th>Val.</th>
             {#if showTrackCol("codec", true)}
-            <th>Formato</th>
+            <th>Códec</th>
             {/if}
             {#if showTrackCol("bitrate", false)}
             <th>Bitrate</th>
@@ -951,7 +952,11 @@
                 </select>
               </td>
               {#if showTrackCol("codec", true)}
-              <td><span class="badge" class:lossless={item.is_lossless}>{item.format}</span></td>
+              <td>
+                <span class="badge" class:lossless={isLosslessCodec(item.codec)}
+                  >{codecLabel(item.codec)}</span
+                >
+              </td>
               {/if}
               {#if showTrackCol("bitrate", false)}
               <td class="mono">{item.bitrate_kbps != null ? `${item.bitrate_kbps} kbps` : "—"}</td>
