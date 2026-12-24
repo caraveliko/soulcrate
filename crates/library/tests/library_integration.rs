@@ -65,7 +65,14 @@ fn test_lofty_read_write_and_embed_cover_flac_mp3_m4a() {
     for fixture in ["sample.flac", "sample.mp3", "sample.m4a"] {
         let file = copy_fixture(fixture, dir.path());
         let initial = store.read_track_metadata(&file).unwrap();
-        assert_eq!(initial.title.as_deref(), Some("Track One"));
+        // sample.mp3 lleva tags propios («Track Two», pista 2) para que una
+        // raíz de prueba con varios fixtures no produzca filas idénticas.
+        let expected_title = if fixture == "sample.mp3" {
+            "Track Two"
+        } else {
+            "Track One"
+        };
+        assert_eq!(initial.title.as_deref(), Some(expected_title));
         assert_eq!(initial.artist.as_deref(), Some("Test Artist"));
         assert!(initial.duration_ms >= 900);
         assert_eq!(initial.sample_rate_hz, 44100);
