@@ -4,10 +4,11 @@ use crate::models::{
     AuditRun, AuditTrackRow, ConversionJob, ConversionReport, DiscogsRelease, DiscogsSearchQuery,
     DiscogsSearchResult, DuplicatePolicy, EditableTags, ImportOutcome, IntegrityReport,
     IssueStatus, LibraryRoot, LocalAlbumFingerprint, MatchDecision, MatchScoreBreakdown,
-    MovedFileReceipt, MutationFileRecord, MutationPlanRecord, PathTemplateContext, PlayableTrack,
-    PlayerSnapshot, ReplayGainMode, ScanRun, SearchHit, SoulseekChatMessage, SoulseekContact,
-    SoulseekCredentials, SoulseekRoom, SoulseekRoomMessage, SoulseekRoomSummary, SoulseekUpload,
-    Tag, TagIssue, Track, UserDirectoryTree,
+    MovedFileReceipt, MutationFileRecord, MutationPlanFilter, MutationPlanRecord,
+    MutationPlanSummary, PathTemplateContext, PlayableTrack, PlayerSnapshot, ReplayGainMode,
+    ScanRun, SearchHit, SoulseekChatMessage, SoulseekContact, SoulseekCredentials, SoulseekRoom,
+    SoulseekRoomMessage, SoulseekRoomSummary, SoulseekUpload, Tag, TagIssue, Track,
+    UserDirectoryTree,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -99,6 +100,15 @@ pub trait LibraryRepository: Send + Sync {
         plan_id: Uuid,
     ) -> CoreResult<Option<(MutationPlanRecord, Vec<MutationFileRecord>)>>;
     async fn list_mutation_plans(&self, limit: u32) -> CoreResult<Vec<MutationPlanRecord>>;
+    async fn list_mutation_plans_page(
+        &self,
+        filter: &MutationPlanFilter,
+    ) -> CoreResult<Vec<MutationPlanSummary>>;
+    async fn count_mutation_plans(
+        &self,
+        kind: Option<&str>,
+        status: Option<&str>,
+    ) -> CoreResult<i64>;
     async fn update_mutation_plan_status(&self, plan_id: Uuid, status: &str) -> CoreResult<()>;
     async fn save_mutation_file(&self, file: &MutationFileRecord) -> CoreResult<()>;
 }
