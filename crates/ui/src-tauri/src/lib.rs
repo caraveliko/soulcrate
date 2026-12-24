@@ -212,6 +212,11 @@ pub fn run() {
                 ));
             });
 
+            // La biblioteca sagrada amanece bloqueada (spec 2026-12-24 §2.4).
+            // Fail-closed: si no se puede forzar solo lectura, no se abre la app.
+            tauri::async_runtime::block_on(commands::library::lock_library_at_startup(&mutations))
+                .map_err(|e| format!("bloqueo de arranque fallido: {e}"))?;
+
             app.manage(UiState {
                 db,
                 player,

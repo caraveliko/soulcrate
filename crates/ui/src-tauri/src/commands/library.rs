@@ -3,11 +3,12 @@ use soulcrate_core::{
     AlbumPage, AlbumQuery, AlbumWithTracks, ArtistPage, ArtistQuery, AutoTagApplyReport,
     AutoTagApplyRequest, AutoTagPreviewRequest, AutoTagPreviewResponse, BackupPruneReport,
     CoreError, LibraryDashboard, LibraryFacets, LibraryHealthReport, LibraryRepository,
-    LibraryRoot, LibrarySafetyState, MutationPlanCreated, MutationPlanDetail, MutationPlanFilter,
-    MutationPlanPage, MutationUndoReport, ReorganizeApplyReport, ReorganizePreview,
-    ReorganizeRequest, ReorganizeUndoReport, ReviewQueueItem, SearchHit,
+    LibraryRoot, LibrarySafetyState, LibraryWriteMode, MutationPlanCreated, MutationPlanDetail,
+    MutationPlanFilter, MutationPlanPage, MutationUndoReport, ReorganizeApplyReport,
+    ReorganizePreview, ReorganizeRequest, ReorganizeUndoReport, ReviewQueueItem, SearchHit,
     SetLibraryWriteModeRequest, TrackPage, TrackQuery, normalize_library_root,
 };
+use soulcrate_library::MutationManager;
 use std::path::PathBuf;
 use tauri::State;
 use uuid::Uuid;
@@ -210,6 +211,15 @@ pub(crate) async fn get_mutation_plan_detail(
     state
         .mutations
         .plan_detail(plan_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Contrato de arranque (spec 2026-12-24 §2.4): la biblioteca sagrada
+/// amanece en solo lectura aunque el ajuste persistido diga lo contrario.
+pub(crate) async fn lock_library_at_startup(mutations: &MutationManager) -> Result<(), String> {
+    mutations
+        .set_write_mode(LibraryWriteMode::ReadOnly)
         .await
         .map_err(|e| e.to_string())
 }
@@ -442,4 +452,32 @@ pub(crate) async fn get_album(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("album {album_id} not found"))
+}
+
+#[cfg(test)]
+mod startup_lock_tests {
+    use super::lock_library_at_startup;
+    use soulcrate_core::{LibraryWriteMode, MetadataStore};
+    use soulcrate_db::SqliteDb;
+    use soulcrate_library::{LoftyMetadataStore, MutationManager};
+    use std::sync::Arc;
+
+    #[test]
+    fn el_arranque_bloquea_un_modo_armado_persistido() -> Result<(), Box<dyn std::error::Error>> {
+        tauri::async_runtime::block_on(async {
+            let db = SqliteDb::connect_in_memory().await?;
+            let metadata: Arc<dyn MetadataStore> = Arc::new(LoftyMetadataStore);
+            let backup =
+                std::env::temp_dir().join(format!("soulcrate-lock-test-{}", uuid::Uuid::new_v4()));
+            let mgr = MutationManager::new(metadata, Arc::new(db.clone()), backup);
+            mgr.set_write_mode(LibraryWriteMode::ApprovalRequired)
+                .await?;
+            lock_library_at_startup(&mgr)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let state = mgr.safety_state().await?;
+            assert_eq!(state.write_mode, LibraryWriteMode::ReadOnly);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+    }
 }
