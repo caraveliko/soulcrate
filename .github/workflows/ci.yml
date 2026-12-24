@@ -18,7 +18,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libdbus-1-dev pkg-config ffmpeg
+          sudo apt-get install -y --no-install-recommends libasound2-dev libdbus-1-dev pkg-config ffmpeg flac
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
