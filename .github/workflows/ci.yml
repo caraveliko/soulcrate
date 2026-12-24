@@ -13,7 +13,7 @@ jobs:
     name: Rust (core & daemon)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install system dependencies
         run: |
@@ -43,7 +43,7 @@ jobs:
       run:
         working-directory: crates/ui
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: oven-sh/setup-bun@v2
 
