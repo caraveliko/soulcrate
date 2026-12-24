@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use soulcrate_core::{
     Album, AlbumWithTracks, CoreError, CoreResult, LibraryRepository, LibraryRoot,
-    MutationFileRecord, MutationPlanRecord, PlayableTrack, ScanRun, SearchHit, Tag, TagKind, Track,
-    TrackListItem,
+    MutationFileRecord, MutationPlanFilter, MutationPlanRecord, MutationPlanSummary, PlayableTrack,
+    ScanRun, SearchHit, Tag, TagKind, Track, TrackListItem,
 };
 use sqlx::Row;
 use std::collections::HashMap;
@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::helpers::{
     db_err, descendant_like_pattern, fmt_dt, parse_fts_terms, parse_uuid, row_to_album,
-    row_to_library_root, row_to_mutation_file, row_to_mutation_plan, row_to_scan_run, row_to_track,
+    row_to_library_root, row_to_mutation_file, row_to_mutation_plan, row_to_mutation_plan_summary,
+    row_to_scan_run, row_to_track,
 };
 
 #[async_trait]
@@ -917,6 +918,48 @@ impl LibraryRepository for SqliteDb {
             out.push(row_to_mutation_plan(&row)?);
         }
         Ok(out)
+    }
+
+    async fn list_mutation_plans_page(
+        &self,
+        filter: &MutationPlanFilter,
+    ) -> CoreResult<Vec<MutationPlanSummary>> {
+        let rows = sqlx::query(
+            "SELECT p.id, p.kind, p.status, p.description, p.created_at, p.applied_at, \
+             p.undone_at, COUNT(f.plan_id) AS file_count \
+             FROM mutation_plans p LEFT JOIN mutation_files f ON f.plan_id = p.id \
+             WHERE (?1 IS NULL OR p.kind = ?1) AND (?2 IS NULL OR p.status = ?2) \
+             GROUP BY p.id ORDER BY p.created_at DESC, p.id ASC LIMIT ?3 OFFSET ?4",
+        )
+        .bind(filter.kind.as_deref())
+        .bind(filter.status.as_deref())
+        .bind(i64::from(filter.limit))
+        .bind(i64::from(filter.offset))
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(row_to_mutation_plan_summary(&row)?);
+        }
+        Ok(out)
+    }
+
+    async fn count_mutation_plans(
+        &self,
+        kind: Option<&str>,
+        status: Option<&str>,
+    ) -> CoreResult<i64> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM mutation_plans p \
+             WHERE (?1 IS NULL OR p.kind = ?1) AND (?2 IS NULL OR p.status = ?2)",
+        )
+        .bind(kind)
+        .bind(status)
+        .fetch_one(self.pool())
+        .await
+        .map_err(db_err)?;
+        row.try_get("n").map_err(db_err)
     }
 
     async fn update_mutation_plan_status(&self, plan_id: Uuid, status: &str) -> CoreResult<()> {

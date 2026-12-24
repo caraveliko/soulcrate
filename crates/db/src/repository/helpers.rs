@@ -1,8 +1,8 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use soulcrate_core::{
     Album, AlbumQuery, AlbumSortField, CoreError, CoreResult, LibraryRoot, MutationFileRecord,
-    MutationPlanRecord, ScanRun, ScanRunStatus, SortDirection, Track, TrackListItem, TrackQuery,
-    TrackSortField,
+    MutationPlanRecord, MutationPlanSummary, ScanRun, ScanRunStatus, SortDirection, Track,
+    TrackListItem, TrackQuery, TrackSortField,
 };
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
@@ -558,5 +558,22 @@ pub(super) fn row_to_mutation_file(row: &SqliteRow) -> CoreResult<MutationFileRe
         after_path: row.try_get("after_path").map_err(db_err)?,
         after_hash: row.try_get("after_hash").map_err(db_err)?,
         status: row.try_get("status").map_err(db_err)?,
+    })
+}
+
+pub(super) fn row_to_mutation_plan_summary(row: &SqliteRow) -> CoreResult<MutationPlanSummary> {
+    let id_str: String = row.try_get("id").map_err(db_err)?;
+    let created_str: String = row.try_get("created_at").map_err(db_err)?;
+    let applied_str: Option<String> = row.try_get("applied_at").map_err(db_err)?;
+    let undone_str: Option<String> = row.try_get("undone_at").map_err(db_err)?;
+    Ok(MutationPlanSummary {
+        id: parse_uuid(&id_str)?,
+        kind: row.try_get("kind").map_err(db_err)?,
+        status: row.try_get("status").map_err(db_err)?,
+        description: row.try_get("description").map_err(db_err)?,
+        file_count: row.try_get("file_count").map_err(db_err)?,
+        created_at: parse_dt(&created_str)?,
+        applied_at: parse_opt_dt(applied_str)?,
+        undone_at: parse_opt_dt(undone_str)?,
     })
 }
