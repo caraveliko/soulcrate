@@ -37,9 +37,10 @@ pub use library::{
 };
 pub use mutations::{
     ApplyMutationPlanRequest, BackupPruneReport, LibrarySafetyState, LibraryWriteMode,
-    MutationFileRecord, MutationOperations, MutationPlanCreated, MutationPlanRecord,
-    MutationPlanSummary, MutationUndoReport, PlannedCreate, PlannedEdit, PlannedMove,
-    SetBackupRetentionRequest, SetLibraryRootWriteRequest, SetLibraryWriteModeRequest,
+    MutationFileRecord, MutationOperations, MutationPlanCreated, MutationPlanDetail,
+    MutationPlanFilter, MutationPlanPage, MutationPlanRecord, MutationPlanSummary,
+    MutationUndoReport, PlannedCreate, PlannedEdit, PlannedMove, SetBackupRetentionRequest,
+    SetLibraryRootWriteRequest, SetLibraryWriteModeRequest,
 };
 pub use player::{PlayableTrack, PlaybackState, PlayerSnapshot, ReplayGainMode};
 pub use playlists::{

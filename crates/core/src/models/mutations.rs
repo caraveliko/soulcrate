@@ -110,6 +110,30 @@ pub struct MutationPlanSummary {
     pub undone_at: Option<DateTime<Utc>>,
 }
 
+/// Filtro del listado paginado de la Bitácora (spec 2026-12-24 §3.2).
+/// `limit`/`offset` obligatorios; `kind`/`status` opcionales (None = todos).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationPlanFilter {
+    pub limit: u32,
+    pub offset: u32,
+    pub kind: Option<String>,
+    pub status: Option<String>,
+}
+
+/// Página de resúmenes + total filtrado (para paginar sin N+1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationPlanPage {
+    pub plans: Vec<MutationPlanSummary>,
+    pub total: i64,
+}
+
+/// Detalle completo de un plan: registro + ficheros con respaldo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MutationPlanDetail {
+    pub plan: MutationPlanRecord,
+    pub files: Vec<MutationFileRecord>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutationPlanCreated {
     pub plan_id: Uuid,
