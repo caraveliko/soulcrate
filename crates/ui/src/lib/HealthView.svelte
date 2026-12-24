@@ -7,14 +7,12 @@
     getLibraryHealth,
     getLibrarySafety,
     listLibraryRoots,
-    listMutationPlans,
     pruneBackupCopies,
     reorganizeApply,
     reorganizePreview,
     reorganizeUndo,
     setBackupRetention,
     setLibraryRootWrite,
-    undoMutationPlan,
   } from "./api";
   import { confirmDialog } from "./confirm";
   import Icon from "./Icon.svelte";
@@ -28,11 +26,16 @@
     LibraryHealthReport,
     LibraryRoot,
     LibrarySafetyState,
-    MutationPlanSummary,
     ReorganizeApplyReport,
     ReorganizePreview,
     ReorganizeUndoReport,
   } from "./types";
+
+  let {
+    onOpenPlan = (_planId: string) => {},
+  }: {
+    onOpenPlan?: (planId: string) => void;
+  } = $props();
 
   const DEFAULT_TEMPLATE =
     "{LibraryRoot}/{Genre}/{AlbumArtist}/{Year}. {Album}/{Track:02d} - {Title}.{ext}";
@@ -61,7 +64,6 @@
   let autoSearched = $state(false);
 
   let safety = $state<LibrarySafetyState | null>(null);
-  let mutationPlans = $state<MutationPlanSummary[]>([]);
   let historyError = $state("");
   let historyMsg = $state("");
   let retentionDays = $state(30);
@@ -82,13 +84,8 @@
 
   async function loadSafetyAndHistory() {
     try {
-      const [safetyState, plans] = await Promise.all([
-        getLibrarySafety(),
-        listMutationPlans(),
-      ]);
-      safety = safetyState;
-      retentionDays = safetyState.backup_retention_days;
-      mutationPlans = plans;
+      safety = await getLibrarySafety();
+      retentionDays = safety.backup_retention_days;
     } catch (e) {
       historyError = String(e);
     }
@@ -98,30 +95,6 @@
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  async function handleUndoPlan(planId: string) {
-    historyError = "";
-    historyMsg = "";
-    const confirmed = await confirmDialog({
-      title: "Deshacer plan de mutación",
-      message: "Se restaurarán las copias de seguridad de este plan y se desharán sus cambios.",
-      details: [
-        `Plan: ${planId}`,
-        "Si algún archivo cambió después de aplicar el plan, no se sobrescribirá.",
-        "El modo solo lectura o una raíz sin permiso de escritura bloquean el undo.",
-      ],
-      confirmLabel: "Deshacer plan",
-      danger: true,
-    });
-    if (!confirmed) return;
-    try {
-      const report = await undoMutationPlan(planId);
-      historyMsg = `Plan deshecho: ${report.restored_files} restaurado(s), ${report.moved_back_files} devuelto(s), ${report.removed_files} eliminado(s).`;
-      await Promise.all([loadReport(), loadSafetyAndHistory(), loadRoots()]);
-    } catch (e) {
-      historyError = String(e);
-    }
   }
 
   async function handleToggleRoot(root: LibraryRoot) {
@@ -617,14 +590,13 @@
     {rootBusy}
     bind:retentionDays
     {safetyBusy}
-    {mutationPlans}
     onToggleRoot={handleToggleRoot}
     onSaveRetention={handleSaveRetention}
     onPruneBackups={handlePruneBackups}
-    onUndoPlan={handleUndoPlan}
+    onOpenBitacora={() => onOpenPlan("")}
   />
 
-  <TagHealthCard {libraryRoots} refreshSignal={report} />
+  <TagHealthCard {libraryRoots} refreshSignal={report} onOpenPlan={onOpenPlan} />
 
   {#if report}
     <HealthReportCards {report} />

@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from "../Icon.svelte";
-  import type { LibraryRoot, LibrarySafetyState, MutationPlanSummary } from "../types";
+  import type { LibraryRoot, LibrarySafetyState } from "../types";
 
   interface Props {
     safety: LibrarySafetyState | null;
@@ -10,11 +10,10 @@
     rootBusy: boolean;
     retentionDays: number;
     safetyBusy: boolean;
-    mutationPlans: MutationPlanSummary[];
     onToggleRoot: (root: LibraryRoot) => void | Promise<void>;
     onSaveRetention: () => void | Promise<void>;
     onPruneBackups: () => void | Promise<void>;
-    onUndoPlan: (planId: string) => void | Promise<void>;
+    onOpenBitacora: () => void;
   }
 
   let {
@@ -25,11 +24,10 @@
     rootBusy,
     retentionDays = $bindable(),
     safetyBusy,
-    mutationPlans,
     onToggleRoot,
     onSaveRetention,
     onPruneBackups,
-    onUndoPlan,
+    onOpenBitacora,
   }: Props = $props();
 </script>
 
@@ -129,44 +127,9 @@
     </div>
   </div>
 
-  {#if mutationPlans.length === 0}
-    <p class="hint">Todavía no hay planes de mutación registrados.</p>
-  {:else}
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Tipo</th>
-            <th>Descripción</th>
-            <th>Archivos</th>
-            <th>Estado</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each mutationPlans as plan (plan.id)}
-            <tr>
-              <td>{plan.kind}</td>
-              <td>{plan.description ?? "—"}</td>
-              <td class="mono-cell">{plan.file_count}</td>
-              <td><span class="badge">{plan.status}</span></td>
-              <td>
-                {#if plan.status === "applied" || plan.status === "failed"}
-                  <button
-                    type="button"
-                    class="secondary"
-                    onclick={() => void onUndoPlan(plan.id)}
-                  >
-                    Deshacer
-                  </button>
-                {/if}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  {/if}
+  <button type="button" class="link" onclick={onOpenBitacora}>
+    Ver la bitácora completa →
+  </button>
 </section>
 
 <style>
@@ -230,38 +193,20 @@
     font-size: 0.78rem;
   }
 
-  .mono-cell {
-    font-family: var(--font-mono);
-    font-size: 0.74rem;
-    color: var(--text-secondary);
+  .link {
+    align-self: flex-start;
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--accent);
+    font-size: 0.82rem;
+    cursor: pointer;
+    text-decoration: underline;
+    transition: color 0.2s ease;
   }
 
-  .table-wrap {
-    overflow: auto;
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.78rem;
-  }
-
-  th,
-  td {
-    text-align: left;
-    padding: 0.45rem 0.6rem;
-    border-bottom: 1px solid var(--border-subtle);
-    vertical-align: top;
-  }
-
-  th {
-    font-size: 0.65rem;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    color: var(--text-muted);
-    background: var(--bg-inset);
+  .link:hover:not(:disabled) {
+    color: var(--accent-hover);
   }
 
   .safety-block {

@@ -21,7 +21,6 @@ import type {
   MutationPlanDetail,
   MutationPlanFilter,
   MutationPlanPage,
-  MutationPlanSummary,
   MutationUndoReport,
   ReorganizeApplyReport,
   ReorganizePreview,
@@ -188,15 +187,6 @@ export async function pruneBackupCopies(): Promise<BackupPruneReport> {
   });
   if (!res.ok) throw new Error(await res.text());
   return res.json() as Promise<BackupPruneReport>;
-}
-
-export async function listMutationPlans(): Promise<MutationPlanSummary[]> {
-  if (isTauri()) {
-    return tauriInvoke<MutationPlanSummary[]>("list_mutation_plans");
-  }
-  const res = await fetch(`${DAEMON_HTTP}/api/library/mutations`);
-  if (!res.ok) throw new Error(await res.text());
-  return res.json() as Promise<MutationPlanSummary[]>;
 }
 
 // La bitácora paginada es solo-desktop (dirección desktop-only aprobada):
