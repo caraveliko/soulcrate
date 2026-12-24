@@ -53,5 +53,8 @@ jobs:
       - name: Type check
         run: bun run check
 
+      - name: Svelte check
+        run: bunx svelte-check --threshold error
+
       - name: Build
         run: bun run build
