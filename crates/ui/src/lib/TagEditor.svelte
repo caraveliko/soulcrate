@@ -34,6 +34,8 @@
   } from "./types";
   import { confirmDialog } from "./confirm";
   import { settingsStore, type FindStrategy } from "./stores/settings.svelte";
+  import TagConvertersPanel from "./tag_editor/TagConvertersPanel.svelte";
+  import TagDiscogsPanel from "./tag_editor/TagDiscogsPanel.svelte";
   import TagExportModal from "./tag_editor/TagExportModal.svelte";
 
   interface Props {
@@ -602,7 +604,7 @@
         case "label":
           return m.label ?? (ext["LABEL"]?.[0] ?? "");
         case "_codec":
-          return m.codec ?? "";
+          return m.format;
         case "_bitrate":
           return m.bitrate_kbps != null ? `${m.bitrate_kbps} kbps` : "";
         case "_length": {

@@ -67,25 +67,6 @@
     localStorage.setItem("sc.wallDensity", density);
   }
 
-  const viewTitle = $derived(
-    viewMode === "grouped"
-      ? "Agrupada"
-      : viewMode === "artists"
-        ? "Artistas"
-        : viewMode === "tracks"
-          ? "Pistas"
-          : viewMode === "genres"
-            ? selectedGenre ?? "Géneros"
-            : selectedGenre ?? "Álbumes",
-  );
-
-  const viewCount = $derived(
-    viewMode === "tracks"
-      ? tracksTotal
-      : viewMode === "genres" && !selectedGenre
-        ? facets.genres.length
-        : albumsTotal,
-  );
   const savedGenre = localStorage.getItem("sc.activeGenre") || undefined;
   let selectedGenre = $state<string | undefined>(savedGenre);
 
@@ -124,6 +105,27 @@
   let tracksTotal = $state(0);
   let tracksLoading = $state(false);
   let tracksError = $state("");
+
+  const viewTitle = $derived(
+    viewMode === "grouped"
+      ? "Agrupada"
+      : viewMode === "artists"
+        ? "Artistas"
+        : viewMode === "tracks"
+          ? "Pistas"
+          : viewMode === "genres"
+            ? selectedGenre ?? "Géneros"
+            : selectedGenre ?? "Álbumes",
+  );
+
+  const viewCount = $derived(
+    viewMode === "tracks"
+      ? tracksTotal
+      : viewMode === "genres" && !selectedGenre
+        ? facets.genres.length
+        : albumsTotal,
+  );
+
   let selectedTrackIds = $state<Set<string>>(new Set());
   let selectedAlbum = $state<AlbumWithTracks | null>(null);
   let brokenCovers = $state<Set<string>>(new Set());
@@ -712,7 +714,7 @@
       >
         ♥ Solo favoritos
       </button>
-      {#if (viewMode === "albums" || viewMode === "grouped" || (viewMode === "genres" && selectedGenre)) && !query.trim()}
+      {#if (viewMode === "albums" || (viewMode === "genres" && selectedGenre)) && !query.trim()}
         <span class="sort-group">
           <span class="sort-label">Orden</span>
           <select aria-label="Ordenar álbumes" bind:value={albumSort}>
