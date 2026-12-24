@@ -1,7 +1,8 @@
 use chrono::{Duration, Utc};
 use soulcrate_core::{
     BackupPruneReport, CoreError, CoreResult, LibrarySafetyState, LibraryWriteMode,
-    MutationFileRecord, MutationPlanCreated, MutationPlanRecord, MutationPlanSummary,
+    MutationFileRecord, MutationPlanCreated, MutationPlanDetail, MutationPlanFilter,
+    MutationPlanPage, MutationPlanRecord, MutationPlanSummary,
 };
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -141,6 +142,25 @@ impl MutationManager {
             });
         }
         Ok(out)
+    }
+
+    /// Página de la Bitácora: resúmenes filtrados + total (spec §3.2).
+    pub async fn list_plans_page(
+        &self,
+        filter: &MutationPlanFilter,
+    ) -> CoreResult<MutationPlanPage> {
+        let plans = self.repo.list_mutation_plans_page(filter).await?;
+        let total = self
+            .repo
+            .count_mutation_plans(filter.kind.as_deref(), filter.status.as_deref())
+            .await?;
+        Ok(MutationPlanPage { plans, total })
+    }
+
+    /// Detalle completo de un plan para la Bitácora (spec §3.2).
+    pub async fn plan_detail(&self, plan_id: Uuid) -> CoreResult<MutationPlanDetail> {
+        let (plan, files) = self.get_plan(plan_id).await?;
+        Ok(MutationPlanDetail { plan, files })
     }
 
     pub async fn get_plan(
