@@ -277,6 +277,14 @@ async fn apply_fix_ciclo_completo_resuelve_incidencia() -> Result<(), Box<dyn st
     assert_eq!(report.errors, [] as [String; 0]);
     assert_eq!(report.updated_files, 1);
 
+    // El informe lleva el id del plan definitivo (spec 2026-12-24 §3.5):
+    // la Bitácora enlaza directamente desde la tarjeta de salud.
+    let (plan, _files) = db
+        .get_mutation_plan(report.plan_id)
+        .await?
+        .ok_or("el plan_id del informe debe existir en BD")?;
+    assert_eq!(plan.kind, "tag_health");
+
     // Tag corregido en disco (verificado por la re-lectura dentro de apply).
     let store = LoftyMetadataStore;
     let tags = store.read_extended_tags(&file)?;

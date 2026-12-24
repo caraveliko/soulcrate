@@ -286,6 +286,7 @@ impl TagEditorService {
     ) -> CoreResult<BatchTagApplyReport> {
         let outcome = self.mutations.apply_plan(plan_id, scanner).await?;
         Ok(BatchTagApplyReport {
+            plan_id,
             updated_files: outcome.applied_edits,
             reindexed_dirs: outcome.reindexed_dirs,
             errors: outcome.errors,

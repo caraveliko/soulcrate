@@ -37,6 +37,8 @@ pub struct BatchTagPatch {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchTagApplyReport {
+    /// Id del plan de mutación aplicado (enlace a la Bitácora).
+    pub plan_id: Uuid,
     pub updated_files: usize,
     pub reindexed_dirs: usize,
     pub errors: Vec<String>,
