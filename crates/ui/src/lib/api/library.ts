@@ -18,6 +18,9 @@ import type {
   LibrarySafetyState,
   LibraryWriteMode,
   MutationPlanCreated,
+  MutationPlanDetail,
+  MutationPlanFilter,
+  MutationPlanPage,
   MutationPlanSummary,
   MutationUndoReport,
   ReorganizeApplyReport,
@@ -194,6 +197,31 @@ export async function listMutationPlans(): Promise<MutationPlanSummary[]> {
   const res = await fetch(`${DAEMON_HTTP}/api/library/mutations`);
   if (!res.ok) throw new Error(await res.text());
   return res.json() as Promise<MutationPlanSummary[]>;
+}
+
+// La bitácora paginada es solo-desktop (dirección desktop-only aprobada):
+// el daemon web no expone estos endpoints.
+function requireTauri(): void {
+  if (!isTauri()) {
+    throw new Error(
+      "Esta función requiere la app de escritorio (Tauri); el daemon web no la expone.",
+    );
+  }
+}
+
+export async function listMutationPlansPage(
+  filter: MutationPlanFilter,
+): Promise<MutationPlanPage> {
+  requireTauri();
+  // El filtro se envía COMPLETO: kind/status siempre presentes, null = todos.
+  return tauriInvoke<MutationPlanPage>("list_mutation_plans", { filter });
+}
+
+export async function getMutationPlanDetail(
+  planId: string,
+): Promise<MutationPlanDetail> {
+  requireTauri();
+  return tauriInvoke<MutationPlanDetail>("get_mutation_plan_detail", { planId });
 }
 
 export async function undoMutationPlan(planId: string): Promise<MutationUndoReport> {
