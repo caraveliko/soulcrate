@@ -49,3 +49,47 @@ export interface MutationUndoReport {
   reindexed_dirs: number;
   errors: string[];
 }
+
+// --- Pieza A (Bitácora): espejos TS del serde de crates/core/src/models/mutations.rs ---
+
+export interface MutationPlanFilter {
+  limit: number;
+  offset: number;
+  kind: string | null;
+  status: string | null;
+}
+
+export interface MutationPlanPage {
+  plans: MutationPlanSummary[];
+  total: number;
+}
+
+export interface MutationPlanRecord {
+  id: string;
+  kind: string;
+  status: string;
+  description: string | null;
+  payload_json: string;
+  created_at: string;
+  applied_at: string | null;
+  undone_at: string | null;
+}
+
+export interface MutationFileRecord {
+  plan_id: string;
+  position: number;
+  path: string;
+  action: string;
+  before_hash: string | null;
+  before_size: number | null;
+  before_mtime_ns: number | null;
+  backup_path: string | null;
+  after_path: string | null;
+  after_hash: string | null;
+  status: string;
+}
+
+export interface MutationPlanDetail {
+  plan: MutationPlanRecord;
+  files: MutationFileRecord[];
+}

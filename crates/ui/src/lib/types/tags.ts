@@ -24,6 +24,7 @@ export interface BatchTagPatch {
 }
 
 export interface BatchTagApplyReport {
+  plan_id: string;
   updated_files: number;
   reindexed_dirs: number;
   errors: string[];
