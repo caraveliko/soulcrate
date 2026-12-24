@@ -514,9 +514,16 @@ fn test_search_aggregator_groups_and_ranks_albums() {
     let results = agg.get_results(search_id);
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].username, "flac_peer");
+    // All-FLAC group → lossless («all» semantics, LOTE N6b); no sidecars were offered.
     assert!(results[0].is_lossless);
     assert_eq!(results[0].files.len(), 3);
+    assert_eq!(results[0].sidecars.len(), 0);
     assert!(results[0].score > results[1].score);
+    // All-MP3 group → not lossless.
+    assert_eq!(results[1].username, "mp3_peer");
+    assert!(!results[1].is_lossless);
+    assert_eq!(results[1].files.len(), 1);
+    assert_eq!(results[1].sidecars.len(), 0);
 }
 
 #[test]
@@ -643,4 +650,151 @@ fn test_search_aggregator_deduplicates_same_peer_and_folder() {
     assert_eq!(results.len(), 1);
     assert!(results[0].free_slots);
     assert_eq!(results[0].avg_speed_bps, 500_000);
+}
+
+/// LOTE N6b regression: the old «any» semantics labelled a group with 1 FLAC +
+/// 2 MP3 as lossless. Now a group is lossless only when ALL its audio files are.
+#[test]
+fn test_search_aggregator_mixed_group_is_not_lossless() {
+    let mut agg = SearchAggregator::new();
+    let search_id = Uuid::new_v4();
+    agg.register_search(11, search_id);
+
+    let file = |name: &str, ext: &str, size: u64| SharedFileEntry {
+        filename: name.to_string(),
+        size,
+        ext: ext.to_string(),
+        attrs: vec![],
+    };
+
+    // Mixed group: 1 FLAC + 2 MP3 in the same folder.
+    agg.ingest_response(
+        11,
+        "peer_mix",
+        &[
+            file("@@music\\Mixed\\01.flac", "flac", 30_000_000),
+            file("@@music\\Mixed\\02.mp3", "mp3", 8_000_000),
+            file("@@music\\Mixed\\03.mp3", "mp3", 9_000_000),
+        ],
+        true,
+        1_000_000,
+        0,
+    );
+    // Control group: all FLAC, same peer/slots/speed.
+    agg.ingest_response(
+        11,
+        "peer_mix",
+        &[
+            file("@@music\\FlacOnly\\01.flac", "flac", 30_000_000),
+            file("@@music\\FlacOnly\\02.flac", "flac", 28_000_000),
+        ],
+        true,
+        1_000_000,
+        0,
+    );
+
+    let results = agg.get_results(search_id);
+    assert_eq!(results.len(), 2);
+    let mixed = results
+        .iter()
+        .find(|g| g.folder == "@@music/Mixed")
+        .unwrap();
+    let flac_only = results
+        .iter()
+        .find(|g| g.folder == "@@music/FlacOnly")
+        .unwrap();
+    assert_eq!(mixed.files.len(), 3);
+    assert!(
+        !mixed.is_lossless,
+        "mixed FLAC+MP3 group must NOT be lossless"
+    );
+    assert!(flac_only.is_lossless);
+    // The lossless bonus (+40) must rank the all-FLAC group above the mixed one.
+    assert!(flac_only.score > mixed.score);
+    assert_eq!(results[0].folder, "@@music/FlacOnly");
+}
+
+/// LOTE N6b: non-audio files (`.cue`, `.log`, `.m3u`, covers) of the same
+/// (username, folder) are kept as `sidecars` of the audio group instead of
+/// being dropped, so enqueueing "the album" does not lose e.g. the CUE of a
+/// FLAC image. Scoring/size/`is_lossless` keep using ONLY the audio files.
+#[test]
+fn test_search_aggregator_keeps_sidecars_per_group() {
+    let mut agg = SearchAggregator::new();
+    let search_id = Uuid::new_v4();
+    agg.register_search(12, search_id);
+
+    let file = |name: &str, ext: &str, size: u64| SharedFileEntry {
+        filename: name.to_string(),
+        size,
+        ext: ext.to_string(),
+        attrs: vec![],
+    };
+
+    let (_, added) = agg
+        .ingest_response(
+            12,
+            "image_peer",
+            &[
+                file("@@flac\\Album\\image.flac", "flac", 400_000_000),
+                file("@@flac\\Album\\image.log", "log", 4_000),
+                file("@@flac\\Album\\image.cue", "cue", 2_000),
+                // Sidecar in a folder WITHOUT audio: no group to attach to → dropped.
+                file("@@flac\\NoAudio\\extra.m3u", "m3u", 100),
+            ],
+            true,
+            2_000_000,
+            0,
+        )
+        .unwrap();
+    assert_eq!(added, 1, "only the folder with audio becomes a group");
+
+    let results = agg.get_results(search_id);
+    assert_eq!(results.len(), 1);
+    let group = &results[0];
+    // Audio untouched: only the image, lossless, size counts ONLY the audio file.
+    assert_eq!(group.files.len(), 1);
+    assert_eq!(group.files[0].path, "@@flac\\Album\\image.flac");
+    assert!(group.is_lossless);
+    assert_eq!(group.total_size_bytes, 400_000_000);
+    // Sidecars of the same folder, sorted by path.
+    let sidecar_paths: Vec<&str> = group.sidecars.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(
+        sidecar_paths,
+        vec!["@@flac\\Album\\image.cue", "@@flac\\Album\\image.log"]
+    );
+
+    // A response with only non-audio files adds no groups (sidecars never create one).
+    let (_, added) = agg
+        .ingest_response(
+            12,
+            "image_peer",
+            &[file("@@flac\\OtroAlbum\\cover.jpg", "jpg", 50_000)],
+            true,
+            2_000_000,
+            0,
+        )
+        .unwrap();
+    assert_eq!(added, 0);
+
+    // The same peer re-answers for the folder: the freshest group wins, sidecars included.
+    agg.ingest_response(
+        12,
+        "image_peer",
+        &[
+            file("@@flac\\Album\\image.flac", "flac", 400_000_000),
+            file("@@flac\\Album\\image-v2.cue", "cue", 2_100),
+        ],
+        true,
+        2_000_000,
+        0,
+    );
+    let results = agg.get_results(search_id);
+    assert_eq!(results.len(), 1);
+    let paths: Vec<&str> = results[0]
+        .sidecars
+        .iter()
+        .map(|s| s.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["@@flac\\Album\\image-v2.cue"]);
 }

@@ -15,13 +15,32 @@ const MAX_GROUPS_PER_SEARCH: usize = 500;
 pub struct AlbumSearchGroup {
     pub username: String,
     pub folder: String,
+    /// Audio files of the group (the album tracks). Only these feed
+    /// `total_size_bytes`, `is_lossless` and `score`.
     pub files: Vec<SoulseekFileEntry>,
+    /// Non-audio files of the same folder (`.cue`, `.log`, `.m3u`, covers…) that
+    /// used to be dropped by the aggregator. They ride along so enqueueing "the
+    /// album" keeps e.g. the CUE sheet of a FLAC image (LOTE N6b).
+    pub sidecars: Vec<SoulseekFileEntry>,
     pub total_size_bytes: u64,
     pub is_lossless: bool,
     pub free_slots: bool,
     pub avg_speed_bps: u32,
     pub queue_length: u32,
     pub score: u32,
+}
+
+/// A group is lossless only when it has audio files and *all* of them are
+/// lossless: one FLAC next to nine MP3s is not a lossless album (LOTE N6b,
+/// fixes the misleading «any» semantics). An empty audio group is never
+/// lossless. Ingest guarantees `files` only holds audio entries (non-audio is
+/// filtered before grouping and kept as sidecars), so the extension lookup
+/// always resolves here; `is_some_and` keeps the helper robust on any input.
+fn group_is_lossless(files: &[SoulseekFileEntry]) -> bool {
+    !files.is_empty()
+        && files.iter().all(|f| {
+            AudioFormat::from_extension(&f.extension).is_some_and(AudioFormat::is_lossless)
+        })
 }
 
 /// Converts a wire `SharedFileEntry` into the public `SoulseekFileEntry` model.
@@ -126,8 +145,10 @@ impl SearchAggregator {
     }
 
     /// Ingests a `FileSearchResponse` from a peer, groups audio files by
-    /// `(username, folder)`, scores each album group, replaces stale duplicates from the
+    /// `(username, folder)`, attaches the non-audio files of the same folder as
+    /// `sidecars` (LOTE N6b), scores each album group, replaces stale duplicates from the
     /// same peer/folder and returns `(search_id, added_groups_count)` if `token` is known.
+    /// Folders without audio files never become a group, so their sidecars are dropped.
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_response(
         &mut self,
@@ -140,13 +161,17 @@ impl SearchAggregator {
     ) -> Option<(Uuid, usize)> {
         let search_id = *self.token_to_search.get(&token)?;
         let mut by_folder: HashMap<String, Vec<SoulseekFileEntry>> = HashMap::new();
+        let mut sidecars_by_folder: HashMap<String, Vec<SoulseekFileEntry>> = HashMap::new();
 
         for f in files {
             let entry = to_soulseek_entry(f);
+            let folder = Self::parent_folder(&entry.path);
             if AudioFormat::from_extension(&entry.extension).is_none() {
+                // Non-audio (`.cue`, `.log`, `.m3u`, covers…) is kept as a sidecar of
+                // the folder's audio group instead of being silently dropped.
+                sidecars_by_folder.entry(folder).or_default().push(entry);
                 continue;
             }
-            let folder = Self::parent_folder(&entry.path);
             by_folder.entry(folder).or_default().push(entry);
         }
 
@@ -161,10 +186,11 @@ impl SearchAggregator {
             .or_insert_with(SearchBucket::new);
         for (folder, mut group_files) in by_folder {
             group_files.sort_by(|a, b| a.path.cmp(&b.path));
+            let mut sidecars = sidecars_by_folder.remove(&folder).unwrap_or_default();
+            sidecars.sort_by(|a, b| a.path.cmp(&b.path));
+            // Scoring, size and lossless semantics keep using ONLY the audio files.
             let total_size_bytes: u64 = group_files.iter().map(|f| f.size_bytes).sum();
-            let is_lossless = group_files.iter().any(|f| {
-                AudioFormat::from_extension(&f.extension).is_some_and(AudioFormat::is_lossless)
-            });
+            let is_lossless = group_is_lossless(&group_files);
             let score = Self::score_group(
                 is_lossless,
                 free_slots,
@@ -173,7 +199,8 @@ impl SearchAggregator {
                 group_files.len(),
             );
 
-            // The same peer can answer several times for the same folder; keep one group.
+            // The same peer can answer several times for the same folder; keep one group
+            // (the freshest answer wins, sidecars included).
             bucket
                 .groups
                 .retain(|g| !(g.username == username && g.folder == folder));
@@ -181,6 +208,7 @@ impl SearchAggregator {
                 username: username.to_string(),
                 folder,
                 files: group_files,
+                sidecars,
                 total_size_bytes,
                 is_lossless,
                 free_slots,
@@ -215,5 +243,68 @@ impl SearchAggregator {
         let before = self.results.len();
         self.prune_expired();
         before - self.results.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, ext: &str, size: u64) -> SoulseekFileEntry {
+        SoulseekFileEntry {
+            path: path.to_string(),
+            size_bytes: size,
+            extension: ext.to_string(),
+            bitrate_kbps: None,
+            duration_secs: None,
+        }
+    }
+
+    /// LOTE N6b regression: the «any» semantics labelled a mixed group
+    /// (1 FLAC + 9 MP3) as lossless; now it requires *all* audio files.
+    #[test]
+    fn mixed_flac_mp3_group_is_not_lossless() {
+        let mixed = [
+            entry("@@m\\Album\\01.flac", "flac", 30_000_000),
+            entry("@@m\\Album\\02.mp3", "mp3", 8_000_000),
+            entry("@@m\\Album\\03.mp3", "mp3", 9_000_000),
+        ];
+        assert!(!group_is_lossless(&mixed));
+    }
+
+    #[test]
+    fn all_lossless_group_is_lossless() {
+        let flacs = [
+            entry("@@m\\Album\\01.flac", "flac", 30_000_000),
+            entry("@@m\\Album\\02.wav", "wav", 30_000_000),
+            entry("@@m\\Album\\03.alac", "alac", 30_000_000),
+        ];
+        assert!(group_is_lossless(&flacs));
+    }
+
+    #[test]
+    fn single_lossy_group_is_not_lossless() {
+        assert!(!group_is_lossless(&[entry(
+            "@@m\\Album\\01.mp3",
+            "mp3",
+            8_000_000
+        )]));
+    }
+
+    /// An empty audio group is never lossless (guard `!files.is_empty()`).
+    #[test]
+    fn empty_audio_group_is_not_lossless() {
+        assert!(!group_is_lossless(&[]));
+    }
+
+    /// Robustness: a non-audio entry (which ingest filters out before grouping)
+    /// never counts as lossless even if it reaches the helper.
+    #[test]
+    fn non_audio_entries_do_not_make_a_group_lossless() {
+        let with_cue = [
+            entry("@@m\\Album\\01.flac", "flac", 30_000_000),
+            entry("@@m\\Album\\01.cue", "cue", 1_000),
+        ];
+        assert!(!group_is_lossless(&with_cue));
     }
 }

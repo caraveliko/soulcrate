@@ -718,7 +718,10 @@
     errorMsg = null;
     infoMsg = null;
     try {
-      const files = group.files.map((f) => f.path);
+      // LOTE N6b: encolar audio + sidecars (.cue/.log/.m3u…) de la misma carpeta,
+      // para no perder p.ej. el CUE de una imagen FLAC. El contrato del daemon
+      // (SoulseekEnqueueRequest.files) no cambia: solo llegan más paths.
+      const files = [...group.files, ...(group.sidecars ?? [])].map((f) => f.path);
       const ids = await soulseekEnqueueAlbum(group.username, files, null);
       infoMsg = `Encolados ${ids.length} archivos de ${group.username}.`;
       await refreshDownloads();

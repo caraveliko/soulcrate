@@ -377,3 +377,113 @@ async fn test_soulseek_contacts_and_chat_http_endpoints() {
         .await;
     server_task.abort();
 }
+
+/// LOTE N6b: enqueueing "the album" of a FLAC+CUE image must include the
+/// sidecars (.cue/.log) next to the audio file. The UI sends audio+sidecar
+/// paths in the same `files` contract; the daemon creates one download per
+/// path, all sharing the batch, and never filters non-audio extensions.
+#[tokio::test]
+async fn test_soulseek_enqueue_album_includes_sidecars() {
+    let mock_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_server.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = mock_server.accept().await
+            && let Ok(Some(frame)) = read_frame(&mut socket).await
+            && let Ok(ServerMessage::Login { .. }) = decode_server_message(&frame)
+        {
+            let resp = encode_server_message(&ServerMessage::LoginResponse {
+                success: true,
+                greeting: "Welcome to MockSlsk".to_string(),
+                ip: [127, 0, 0, 1],
+                checksum: String::new(),
+                is_supporter: false,
+                detail: None,
+            });
+            let _ = write_frame(&mut socket, &resp).await;
+            while let Ok(Some(_)) = read_frame(&mut socket).await {}
+        }
+    });
+
+    let db = SqliteDb::connect_in_memory().await.unwrap();
+    let bus = EventBus::new(32);
+    let state = make_test_state(db, bus);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let connect_res = client
+        .post(format!("{base}/api/soulseek/connect"))
+        .json(&SoulseekCredentials {
+            server_addr: mock_addr.to_string(),
+            username: "tester".to_string(),
+            password: "secret".to_string(),
+            listen_port: 0,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(connect_res.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // The UI enqueues group.files + group.sidecars in a single `files` list.
+    let download_ids: Vec<Uuid> = client
+        .post(format!("{base}/api/soulseek/download"))
+        .json(&serde_json::json!({
+            "username": "image_peer",
+            "files": [
+                "@@flac\\Album\\image.flac",
+                "@@flac\\Album\\image.cue",
+                "@@flac\\Album\\image.log",
+            ],
+            "batch_id": "batch-sidecars",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(download_ids.len(), 3, "the .cue/.log must also be enqueued");
+
+    let downloads: serde_json::Value = client
+        .get(format!("{base}/api/downloads"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = downloads.as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let mut paths: Vec<&str> = items
+        .iter()
+        .map(|d| d["remote_path"].as_str().unwrap())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        vec![
+            "@@flac\\Album\\image.cue",
+            "@@flac\\Album\\image.flac",
+            "@@flac\\Album\\image.log",
+        ]
+    );
+    assert!(
+        items
+            .iter()
+            .all(|d| d["batch_id"].as_str() == Some("batch-sidecars")),
+        "audio and sidecars must share the album batch"
+    );
+
+    let _ = client
+        .post(format!("{base}/api/soulseek/disconnect"))
+        .send()
+        .await;
+    server_task.abort();
+}

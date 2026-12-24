@@ -117,8 +117,16 @@ export interface SoulseekFileEntry {
 export interface AlbumSearchGroup {
   username: string;
   folder: string;
+  /** Audio files of the group; the only ones counted for size/score/is_lossless. */
   files: SoulseekFileEntry[];
+  /**
+   * Non-audio files of the same folder (.cue/.log/.m3u, covers…). Contract
+   * change LOTE N6b: populated by the daemon aggregator and enqueued together
+   * with `files` on "Descargar álbum", so a FLAC image keeps its CUE sheet.
+   */
+  sidecars: SoulseekFileEntry[];
   total_size_bytes: number;
+  /** True only when EVERY audio file of the group is lossless (LOTE N6b). */
   is_lossless: boolean;
   free_slots: boolean;
   avg_speed_bps: number;
