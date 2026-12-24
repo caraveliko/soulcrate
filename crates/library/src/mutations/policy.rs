@@ -1,8 +1,8 @@
 use chrono::{Duration, Utc};
 use soulcrate_core::{
-    BackupPruneReport, CoreError, CoreResult, LibrarySafetyState, LibraryWriteMode,
-    MutationFileRecord, MutationPlanCreated, MutationPlanDetail, MutationPlanFilter,
-    MutationPlanPage, MutationPlanRecord, MutationPlanSummary,
+    BackupPruneReport, CoreError, CoreResult, LibraryRepository, LibrarySafetyState,
+    LibraryWriteMode, MutationFileRecord, MutationPlanCreated, MutationPlanDetail,
+    MutationPlanFilter, MutationPlanPage, MutationPlanRecord, MutationPlanSummary,
 };
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -13,14 +13,63 @@ use super::{
     MUTATION_BACKUP_RETENTION_DAYS_KEY, MutationManager,
 };
 
+/// Resolves the effective write mode from app settings (`read_only` when the
+/// setting is missing or corrupt).
+pub(crate) async fn resolve_write_mode(
+    repo: &dyn LibraryRepository,
+) -> CoreResult<LibraryWriteMode> {
+    let raw = repo
+        .get_app_setting(LIBRARY_WRITE_MODE_KEY)
+        .await?
+        .unwrap_or_else(|| LibraryWriteMode::ReadOnly.as_str().to_string());
+    Ok(LibraryWriteMode::from_str_lossy(&raw).unwrap_or(LibraryWriteMode::ReadOnly))
+}
+
+/// Global gate: refuses every library write while the write mode is
+/// `ReadOnly`. Shared by `MutationManager` and `LibraryOrganizer` so the
+/// download pipeline cannot bypass the sacred-library model.
+pub(crate) async fn ensure_write_mode_allows(repo: &dyn LibraryRepository) -> CoreResult<()> {
+    match resolve_write_mode(repo).await? {
+        LibraryWriteMode::ApprovalRequired => Ok(()),
+        LibraryWriteMode::ReadOnly => Err(CoreError::PolicyViolation(
+            "La biblioteca está en modo solo lectura. Desbloquea la escritura explícitamente para poder aplicar cambios.".to_string(),
+        )),
+    }
+}
+
+/// Per-root gate: every path must live under a library root whose
+/// per-root write permission is enabled (same `canonical_scope_path`
+/// criterion used by mutation plans).
+pub(crate) async fn ensure_paths_under_writable_roots(
+    repo: &dyn LibraryRepository,
+    paths: &[PathBuf],
+) -> CoreResult<()> {
+    let roots = repo.list_library_roots().await?;
+    let allowed: Vec<PathBuf> = roots
+        .iter()
+        .filter(|root| root.write_enabled)
+        .map(|root| canonical_scope_path(Path::new(&root.root_path)))
+        .collect();
+    for path in paths {
+        let canonical = canonical_scope_path(path);
+        if !allowed.iter().any(|root| canonical.starts_with(root)) {
+            let root_hint = if roots.is_empty() {
+                "no hay raíces de biblioteca registradas".to_string()
+            } else {
+                "activa el permiso de escritura de su raíz en Salud → Seguridad".to_string()
+            };
+            return Err(CoreError::PolicyViolation(format!(
+                "la ruta no está dentro de una raíz habilitada para escritura: {} ({root_hint})",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl MutationManager {
     pub async fn write_mode(&self) -> CoreResult<LibraryWriteMode> {
-        let raw = self
-            .repo
-            .get_app_setting(LIBRARY_WRITE_MODE_KEY)
-            .await?
-            .unwrap_or_else(|| LibraryWriteMode::ReadOnly.as_str().to_string());
-        Ok(LibraryWriteMode::from_str_lossy(&raw).unwrap_or(LibraryWriteMode::ReadOnly))
+        resolve_write_mode(self.repo.as_ref()).await
     }
 
     pub async fn set_write_mode(&self, mode: LibraryWriteMode) -> CoreResult<()> {
@@ -50,12 +99,7 @@ impl MutationManager {
     }
 
     pub(super) async fn ensure_writable(&self) -> CoreResult<()> {
-        match self.write_mode().await? {
-            LibraryWriteMode::ApprovalRequired => Ok(()),
-            LibraryWriteMode::ReadOnly => Err(CoreError::PolicyViolation(
-                "La biblioteca está en modo solo lectura. Desbloquea la escritura explícitamente para poder aplicar cambios.".to_string(),
-            )),
-        }
+        ensure_write_mode_allows(self.repo.as_ref()).await
     }
 
     /// Requires every mutation path to live under a library root whose
@@ -64,33 +108,14 @@ impl MutationManager {
         &self,
         files: &[MutationFileRecord],
     ) -> CoreResult<()> {
-        let roots = self.repo.list_library_roots().await?;
-        let allowed: Vec<PathBuf> = roots
-            .iter()
-            .filter(|root| root.write_enabled)
-            .map(|root| canonical_scope_path(Path::new(&root.root_path)))
-            .collect();
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(files.len().saturating_mul(2));
         for file in files {
-            let mut paths = vec![PathBuf::from(&file.path)];
+            paths.push(PathBuf::from(&file.path));
             if let Some(after_path) = &file.after_path {
                 paths.push(PathBuf::from(after_path));
             }
-            for path in paths {
-                let canonical = canonical_scope_path(&path);
-                if !allowed.iter().any(|root| canonical.starts_with(root)) {
-                    let root_hint = if roots.is_empty() {
-                        "no hay raíces de biblioteca registradas".to_string()
-                    } else {
-                        "activa el permiso de escritura de su raíz en Salud → Seguridad".to_string()
-                    };
-                    return Err(CoreError::PolicyViolation(format!(
-                        "la ruta no está dentro de una raíz habilitada para escritura: {} ({root_hint})",
-                        path.display()
-                    )));
-                }
-            }
         }
-        Ok(())
+        ensure_paths_under_writable_roots(self.repo.as_ref(), &paths).await
     }
 
     pub async fn safety_state(&self) -> CoreResult<LibrarySafetyState> {

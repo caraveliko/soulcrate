@@ -5,13 +5,13 @@ use pretty_assertions::assert_eq;
 use soulcrate_converter::FfmpegConverter;
 use soulcrate_core::{
     AppEvent, AudioConverter, DiscogsClient, DownloadRecord, DownloadStatus, DuplicatePolicy,
-    EventBus, FileOrganizer, ImportOutcome, LibraryRepository, LibraryRoot, LossyToLosslessPolicy,
-    MetadataStore, PipelineConfig, PipelineOutcome, ReleaseMatcher, ReviewQueueItem,
-    normalize_library_root,
+    EventBus, FileOrganizer, ImportOutcome, LibraryRepository, LibraryRoot, LibraryWriteMode,
+    LossyToLosslessPolicy, MetadataStore, PipelineConfig, PipelineOutcome, ReleaseMatcher,
+    ReviewQueueItem, normalize_library_root,
 };
 use soulcrate_daemon::{DownloadPipelineService, PipelineOrchestrator};
 use soulcrate_db::SqliteDb;
-use soulcrate_library::{LibraryOrganizer, LoftyMetadataStore};
+use soulcrate_library::{LIBRARY_WRITE_MODE_KEY, LibraryOrganizer, LoftyMetadataStore};
 use soulcrate_tagger::{AutoTagger, DefaultReleaseMatcher, DiscogsConfig, DiscogsHttpClient};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,6 +84,27 @@ async fn test_full_pipeline_staging_cue_split_discogs_import_fts5() {
 
     let staging_dir = TempDir::new().unwrap();
     let library_dir = TempDir::new().unwrap();
+
+    // Sacred-library gates (LOTE N6): honest setup — the destination root must
+    // be registered with write enabled and the global write mode unlocked.
+    let gate_now = Utc::now();
+    db.upsert_library_root(&LibraryRoot {
+        root_path: normalize_library_root(library_dir.path()),
+        label: None,
+        scan_enabled: true,
+        write_enabled: true,
+        last_scanned_at: None,
+        created_at: gate_now,
+        updated_at: gate_now,
+    })
+    .await
+    .unwrap();
+    db.set_app_setting(
+        LIBRARY_WRITE_MODE_KEY,
+        LibraryWriteMode::ApprovalRequired.as_str(),
+    )
+    .await
+    .unwrap();
 
     // Generate 2-second FLAC + CUE in staging
     let image_flac = staging_dir.path().join("image.flac");
@@ -341,6 +362,13 @@ async fn test_download_pipeline_service_imports_staged_and_reviewed_batches() {
     })
     .await
     .unwrap();
+    // Sacred-library gates (LOTE N6): unlock the global write mode too.
+    db.set_app_setting(
+        LIBRARY_WRITE_MODE_KEY,
+        LibraryWriteMode::ApprovalRequired.as_str(),
+    )
+    .await
+    .unwrap();
 
     let metadata: Arc<dyn MetadataStore> = Arc::new(LoftyMetadataStore);
     let discogs: Arc<dyn DiscogsClient> = Arc::new(
@@ -483,5 +511,181 @@ FILE "image.flac" WAVE
     assert_eq!(
         rejected.error_message.as_deref(),
         Some("Revisión manual rechazada")
+    );
+}
+
+fn has_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                has_files(&path)
+            } else {
+                true
+            }
+        })
+    })
+}
+
+/// Mounts the Discogs search/release and cover-art mocks (same payloads as the
+/// happy-path tests) so a batch auto-accepts and reaches the import gate.
+async fn mount_split_album_mocks(server: &MockServer, cover_bytes: Vec<u8>) {
+    Mock::given(method("GET"))
+        .and(path("/database/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "id": 9001,
+                "master_id": 9000,
+                "title": "Test Artist - Split Album",
+                "year": "2024"
+            }]
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/releases/9001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 9001,
+            "master_id": 9000,
+            "title": "Split Album",
+            "year": 2024,
+            "artists": [{ "name": "Test Artist" }],
+            "genres": ["Electronic"],
+            "styles": ["IDM"],
+            "labels": [{ "name": "Warp", "catno": "WAP9001" }],
+            "images": [{ "type": "primary", "uri": format!("{}/cover.png", server.uri()) }],
+            "tracklist": [
+                { "position": "1", "title": "First Half", "duration": "0:01", "type_": "track" },
+                { "position": "2", "title": "Second Half", "duration": "0:01", "type_": "track" }
+            ]
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/cover.png"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/png")
+                .set_body_bytes(cover_bytes),
+        )
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn test_download_pipeline_read_only_library_fails_batch_with_policy_violation() {
+    let server = MockServer::start().await;
+    let db = SqliteDb::connect_in_memory().await.unwrap();
+    let bus = EventBus::new(64);
+    let mut rx = bus.subscribe();
+
+    let cover_bytes = std::fs::read(fixtures_dir().join("cover.png")).unwrap();
+    mount_split_album_mocks(&server, cover_bytes).await;
+
+    let staging_root = TempDir::new().unwrap();
+    let library_dir = TempDir::new().unwrap();
+    // The destination root is writable on purpose: the gate that must block
+    // the import is the global write mode, left at its default (read_only).
+    let now = Utc::now();
+    db.upsert_library_root(&LibraryRoot {
+        root_path: normalize_library_root(library_dir.path()),
+        label: None,
+        scan_enabled: true,
+        write_enabled: true,
+        last_scanned_at: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    let metadata: Arc<dyn MetadataStore> = Arc::new(LoftyMetadataStore);
+    let discogs: Arc<dyn DiscogsClient> = Arc::new(
+        DiscogsHttpClient::new(
+            DiscogsConfig {
+                base_url: server.uri(),
+                token: None,
+                user_agent: "SoulCrateE2E/0.1".to_string(),
+                requests_per_minute: 60,
+            },
+            db.clone(),
+        )
+        .unwrap(),
+    );
+    let tagger = Arc::new(AutoTagger::new(
+        discogs,
+        Arc::new(DefaultReleaseMatcher),
+        metadata,
+        db.clone(),
+        bus.clone(),
+    ));
+    let service = Arc::new(DownloadPipelineService::new(
+        db.clone(),
+        bus.clone(),
+        tagger,
+        staging_root.path().to_path_buf(),
+    ));
+
+    // Staged FLAC+CUE batch, identical to the happy-path fixture.
+    let batch_dir = staging_root.path().join("peer").join("Album");
+    std::fs::create_dir_all(&batch_dir).unwrap();
+    let image_flac = batch_dir.join("image.flac");
+    let cue_path = batch_dir.join("image.cue");
+    generate_sine_flac(&image_flac, 440, 2).await;
+    std::fs::write(
+        &cue_path,
+        r#"
+PERFORMER "Test Artist"
+TITLE "Split Album"
+FILE "image.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "First Half"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Second Half"
+    INDEX 01 00:01:00
+"#,
+    )
+    .unwrap();
+    let record = staged_download_record("batch-readonly", &image_flac);
+    let download_id = record.id;
+    db.upsert_download(&record).await.unwrap();
+
+    assert_eq!(service.scan_pending_batches().await.unwrap(), 1);
+
+    // The batch ends failed with the read-only PolicyViolation message.
+    let failed = wait_download_status(&db, download_id, DownloadStatus::Failed).await;
+    let message = failed.error_message.unwrap();
+    assert!(
+        message.contains("policy violation") && message.contains("solo lectura"),
+        "unexpected failure message: {message}"
+    );
+
+    // The import wrote nothing: library empty, no albums, no FTS hits.
+    assert!(
+        !has_files(library_dir.path()),
+        "read-only library must not receive files"
+    );
+    assert_eq!(db.list_albums(None, None, 10, 0).await.unwrap(), []);
+    assert_eq!(db.search_fts("Split Album", 10, 0).await.unwrap(), []);
+
+    // The batch runner also surfaces the error on the event bus.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_system_error = false;
+    while tokio::time::Instant::now() < deadline && !saw_system_error {
+        match rx.try_recv() {
+            Ok(AppEvent::SystemError {
+                component,
+                message: bus_message,
+            }) if component == "soulseek-pipeline" => {
+                saw_system_error = bus_message.contains("solo lectura");
+            }
+            Ok(_) => {}
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    assert!(
+        saw_system_error,
+        "expected SystemError carrying the policy violation"
     );
 }

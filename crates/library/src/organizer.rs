@@ -1,15 +1,30 @@
 use crate::fs_ops::atomic_move;
+use crate::mutations::{ensure_paths_under_writable_roots, ensure_write_mode_allows};
 use crate::template::{render_track_path, sanitize_path_component};
 use async_trait::async_trait;
 use chrono::Utc;
 use soulcrate_core::{
-    Album, AlbumImportSpec, AppEvent, AudioFormat, CoreError, CoreResult, DuplicatePolicy,
-    EventBus, FileOrganizer, ImportOutcome, LibraryRepository, MetadataStore, MovedFileReceipt,
-    PathTemplateContext, TagKind, Track, normalize_key,
+    Album, AlbumImportSpec, AppEvent, AudioFileMetadata, AudioFormat, CoreError, CoreResult,
+    DuplicatePolicy, EventBus, FileOrganizer, ImportOutcome, LibraryRepository, MetadataStore,
+    MovedFileReceipt, PathTemplateContext, TagKind, Track, normalize_key,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Everything resolved during the read-only first pass of `import_album`
+/// (metadata + rendered destination) so the write gates can be verified
+/// before the first file is moved.
+struct StagedImportTrack {
+    src_path: PathBuf,
+    dst_path: PathBuf,
+    fmt: AudioFormat,
+    disc: u32,
+    track_num: u32,
+    title: String,
+    artist: String,
+    meta: AudioFileMetadata,
+}
 
 /// Organizes staged albums into the music library, enforces duplicate policies,
 /// and indexes them into `LibraryRepository`.
@@ -93,6 +108,10 @@ impl FileOrganizer for LibraryOrganizer {
         spec: &AlbumImportSpec,
         policy: DuplicatePolicy,
     ) -> CoreResult<ImportOutcome> {
+        // Sacred-library gate (a): the global write mode must allow writes
+        // before the import inspects staging or touches anything.
+        ensure_write_mode_allows(self.repo.as_ref()).await?;
+
         let audio_files = Self::collect_audio_files(staging_dir)?;
         if audio_files.is_empty() {
             return Err(CoreError::InvalidInput(format!(
@@ -132,11 +151,11 @@ impl FileOrganizer for LibraryOrganizer {
 
         let now = Utc::now();
         let album_id = Uuid::new_v4();
-        let mut tracks = Vec::with_capacity(audio_files.len());
-        let mut total_duration_ms: i64 = 0;
-        let mut max_disc: i32 = 1;
-        let mut album_root: Option<PathBuf> = None;
 
+        // Read-only first pass: resolve every destination path so the write
+        // gates can be checked before the first move; a rejection must leave
+        // no partial effects on disk or in the database.
+        let mut staged: Vec<StagedImportTrack> = Vec::with_capacity(audio_files.len());
         for (idx, (src_path, fmt, ext)) in audio_files.into_iter().enumerate() {
             let meta = self.metadata.read_track_metadata(&src_path)?;
             let disc = meta.disc_number.unwrap_or(1);
@@ -178,16 +197,41 @@ impl FileOrganizer for LibraryOrganizer {
             };
 
             let dst_path = self.render_track_path(&spec.path_template, &ctx)?;
+            staged.push(StagedImportTrack {
+                src_path,
+                dst_path,
+                fmt,
+                disc,
+                track_num,
+                title,
+                artist,
+                meta,
+            });
+        }
+
+        // Sacred-library gate (b): every rendered destination must fall under
+        // a library root with `write_enabled = true` (same criterion as
+        // `MutationManager::ensure_paths_writable`).
+        let destinations: Vec<PathBuf> = staged.iter().map(|t| t.dst_path.clone()).collect();
+        ensure_paths_under_writable_roots(self.repo.as_ref(), &destinations).await?;
+
+        // Write pass: moves and track rows happen only after both gates pass.
+        let mut tracks = Vec::with_capacity(staged.len());
+        let mut total_duration_ms: i64 = 0;
+        let mut max_disc: i32 = 1;
+        let mut album_root: Option<PathBuf> = None;
+
+        for item in staged {
             if album_root.is_none() {
-                album_root = dst_path.parent().map(Path::to_path_buf);
+                album_root = item.dst_path.parent().map(Path::to_path_buf);
             }
 
-            let receipt = self.atomic_move(&src_path, &dst_path).await?;
-            let fs_meta = tokio::fs::metadata(&dst_path).await?;
-            let duration_ms = i64::try_from(meta.duration_ms).unwrap_or(0);
+            let receipt = self.atomic_move(&item.src_path, &item.dst_path).await?;
+            let fs_meta = tokio::fs::metadata(&item.dst_path).await?;
+            let duration_ms = i64::try_from(item.meta.duration_ms).unwrap_or(0);
             total_duration_ms += duration_ms;
 
-            let disc_i32 = i32::try_from(disc).unwrap_or(1);
+            let disc_i32 = i32::try_from(item.disc).unwrap_or(1);
             if disc_i32 > max_disc {
                 max_disc = disc_i32;
             }
@@ -196,11 +240,11 @@ impl FileOrganizer for LibraryOrganizer {
                 id: Uuid::new_v4(),
                 album_id,
                 disc_number: disc_i32,
-                track_number: i32::try_from(track_num).unwrap_or(1),
-                title,
-                artist,
+                track_number: i32::try_from(item.track_num).unwrap_or(1),
+                title: item.title,
+                artist: item.artist,
                 duration_ms,
-                file_path: dst_path.to_string_lossy().into_owned(),
+                file_path: item.dst_path.to_string_lossy().into_owned(),
                 file_size_bytes: i64::try_from(receipt.bytes_written).unwrap_or(0),
                 file_mtime_unix: fs_meta
                     .modified()
@@ -208,17 +252,17 @@ impl FileOrganizer for LibraryOrganizer {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0)),
                 xxh3_hash: receipt.xxh3_hash,
-                codec: fmt.codec_str().to_string(),
-                is_lossless: fmt.is_lossless(),
-                sample_rate_hz: i32::try_from(meta.sample_rate_hz).unwrap_or(44100),
-                bit_depth: meta.bit_depth.map(i32::from),
-                bitrate_kbps: meta.bitrate_kbps.and_then(|b| i32::try_from(b).ok()),
-                channels: i32::from(meta.channels),
-                has_cover_art: meta.has_cover_art,
-                rg_track_gain_db: meta.replay_gain.track_gain_db,
-                rg_track_peak: meta.replay_gain.track_peak,
-                rg_album_gain_db: meta.replay_gain.album_gain_db,
-                rg_album_peak: meta.replay_gain.album_peak,
+                codec: item.fmt.codec_str().to_string(),
+                is_lossless: item.fmt.is_lossless(),
+                sample_rate_hz: i32::try_from(item.meta.sample_rate_hz).unwrap_or(44100),
+                bit_depth: item.meta.bit_depth.map(i32::from),
+                bitrate_kbps: item.meta.bitrate_kbps.and_then(|b| i32::try_from(b).ok()),
+                channels: i32::from(item.meta.channels),
+                has_cover_art: item.meta.has_cover_art,
+                rg_track_gain_db: item.meta.replay_gain.track_gain_db,
+                rg_track_peak: item.meta.replay_gain.track_peak,
+                rg_album_gain_db: item.meta.replay_gain.album_gain_db,
+                rg_album_peak: item.meta.replay_gain.album_peak,
                 play_count: 0,
                 last_played_at: None,
                 integrity_verified_at: Some(now),

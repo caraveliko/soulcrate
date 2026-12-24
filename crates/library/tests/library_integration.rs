@@ -10,8 +10,9 @@ use soulcrate_core::{
 };
 use soulcrate_db::SqliteDb;
 use soulcrate_library::{
-    LibraryOrganizer, LibraryReorganizer, LibraryScanner, LoftyMetadataStore, MutationManager,
-    TagEditorService, compute_xxh3_file, copy_verify_and_swap, render_track_path,
+    LIBRARY_WRITE_MODE_KEY, LibraryOrganizer, LibraryReorganizer, LibraryScanner,
+    LoftyMetadataStore, MutationManager, TagEditorService, compute_xxh3_file, copy_verify_and_swap,
+    render_track_path,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -238,6 +239,16 @@ async fn test_duplicate_policy_replace_lossy_with_lossless() {
     let stage_mp3 = TempDir::new().unwrap();
     let stage_flac = TempDir::new().unwrap();
 
+    // Sacred-library gates (LOTE N6): importing requires the global write mode
+    // unlocked and the destination root enabled for writing.
+    register_root(&db, lib_root.path(), true).await;
+    db.set_app_setting(
+        LIBRARY_WRITE_MODE_KEY,
+        LibraryWriteMode::ApprovalRequired.as_str(),
+    )
+    .await
+    .unwrap();
+
     copy_fixture("sample.mp3", stage_mp3.path());
     copy_fixture("sample.flac", stage_flac.path());
 
@@ -319,6 +330,108 @@ async fn test_duplicate_policy_replace_lossy_with_lossless() {
         }
     }
     assert!(saw_replaced, "expected AppEvent::AlbumReplaced");
+}
+
+fn has_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                has_files(&path)
+            } else {
+                true
+            }
+        })
+    })
+}
+
+#[tokio::test]
+async fn test_import_album_respects_library_write_gates() {
+    let db = Arc::new(SqliteDb::connect_in_memory().await.unwrap());
+    let metadata: Arc<dyn MetadataStore> = Arc::new(LoftyMetadataStore);
+    let bus = EventBus::new(32);
+    let organizer = LibraryOrganizer::new(db.clone(), metadata, bus);
+
+    let lib_root = TempDir::new().unwrap();
+    let staging = TempDir::new().unwrap();
+    let staged_file = copy_fixture("sample.flac", staging.path());
+    let staged_bytes = std::fs::read(&staged_file).unwrap();
+
+    let spec = AlbumImportSpec {
+        library_root: lib_root.path().to_path_buf(),
+        path_template: "{LibraryRoot}/{AlbumArtist}/{Album}/{Track:02d} - {Title}.{ext}"
+            .to_string(),
+        album_artist: "Test Artist".to_string(),
+        album_title: "Gated Album".to_string(),
+        genre: Some("Electronic".to_string()),
+        year: Some(2024),
+        release_date: None,
+        discogs_release_id: Some(3001),
+        discogs_master_id: Some(4001),
+        label: None,
+        catalog_number: None,
+        match_score: Some(0.95),
+        tags: vec![],
+    };
+
+    // 1. Global read-only mode (the default) blocks the import even with a
+    //    writable root registered: nothing moves and nothing is indexed.
+    register_root(&db, lib_root.path(), true).await;
+    let err = organizer
+        .import_album(staging.path(), &spec, DuplicatePolicy::KeepBoth)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::PolicyViolation(_)));
+    assert!(err.to_string().contains("solo lectura"), "{err}");
+    assert_eq!(
+        std::fs::read(&staged_file).unwrap(),
+        staged_bytes,
+        "staged file must not be touched"
+    );
+    assert!(!has_files(lib_root.path()), "library must stay empty");
+    assert_eq!(db.list_albums(None, None, 10, 0).await.unwrap(), []);
+
+    // 2. Write mode unlocked but the destination root has write_enabled=false.
+    db.set_app_setting(
+        LIBRARY_WRITE_MODE_KEY,
+        LibraryWriteMode::ApprovalRequired.as_str(),
+    )
+    .await
+    .unwrap();
+    register_root(&db, lib_root.path(), false).await;
+    let err = organizer
+        .import_album(staging.path(), &spec, DuplicatePolicy::KeepBoth)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::PolicyViolation(_)));
+    assert!(err.to_string().contains("raíz habilitada"), "{err}");
+    assert_eq!(
+        std::fs::read(&staged_file).unwrap(),
+        staged_bytes,
+        "staged file must not be touched"
+    );
+    assert!(!has_files(lib_root.path()), "library must stay empty");
+    assert_eq!(db.list_albums(None, None, 10, 0).await.unwrap(), []);
+
+    // 3. Both gates open: the very same import succeeds and moves the file.
+    register_root(&db, lib_root.path(), true).await;
+    let outcome = organizer
+        .import_album(staging.path(), &spec, DuplicatePolicy::KeepBoth)
+        .await
+        .unwrap();
+    match outcome {
+        ImportOutcome::Imported { track_count, .. } => assert_eq!(track_count, 1),
+        other => panic!("expected Imported, got {other:?}"),
+    }
+    assert!(
+        !staged_file.exists(),
+        "staged file must move into the library"
+    );
+    assert!(
+        has_files(lib_root.path()),
+        "library must contain the import"
+    );
+    assert_eq!(db.list_albums(None, None, 10, 0).await.unwrap().len(), 1);
 }
 
 #[tokio::test]

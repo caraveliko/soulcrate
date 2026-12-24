@@ -7,6 +7,10 @@ mod io;
 mod plan;
 mod policy;
 
+// Write gates shared with `LibraryOrganizer` (sacred-library model): the
+// download pipeline import must honour the same policy as mutation plans.
+pub(crate) use policy::{ensure_paths_under_writable_roots, ensure_write_mode_allows};
+
 /// Setting key storing `LibraryWriteMode` (`read_only` by default).
 pub const LIBRARY_WRITE_MODE_KEY: &str = "library_write_mode";
 
