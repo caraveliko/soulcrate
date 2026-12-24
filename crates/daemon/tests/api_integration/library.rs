@@ -2,7 +2,8 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use pretty_assertions::assert_eq;
 use soulcrate_core::{
-    Album, AppEvent, EventBus, LibraryRepository, MetadataStore, PlayerSnapshot, ReviewQueueItem, SearchHit, Tag, TagKind, Track, normalize_key,
+    Album, AppEvent, EventBus, LibraryRepository, MetadataStore, PlayerSnapshot, ReviewQueueItem,
+    SearchHit, Tag, TagKind, Track, normalize_key,
 };
 use soulcrate_daemon::build_router;
 use soulcrate_db::SqliteDb;

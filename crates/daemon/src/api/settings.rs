@@ -66,7 +66,10 @@ impl Default for TagFilePolicies {
 
 pub fn extract_tag_file_policies(raw: Option<&Value>) -> TagFilePolicies {
     let mut out = TagFilePolicies::default();
-    let Some(tf) = raw.and_then(|v| v.get("tagsAndFiles")).and_then(Value::as_object) else {
+    let Some(tf) = raw
+        .and_then(|v| v.get("tagsAndFiles"))
+        .and_then(Value::as_object)
+    else {
         return out;
     };
     if let Some(v) = tf.get("leadingZerosTrack").and_then(Value::as_bool) {
@@ -84,7 +87,10 @@ pub fn extract_tag_file_policies(raw: Option<&Value>) -> TagFilePolicies {
     if let Some(v) = tf.get("defaultCoverFilename").and_then(Value::as_str) {
         out.default_cover_filename = v.to_string();
     }
-    if let Some(v) = tf.get("hideFirstFolderImageAsCover").and_then(Value::as_bool) {
+    if let Some(v) = tf
+        .get("hideFirstFolderImageAsCover")
+        .and_then(Value::as_bool)
+    {
         out.hide_first_folder_image_as_cover = v;
     }
     if let Some(v) = tf.get("fileFilterExtensions").and_then(Value::as_str) {

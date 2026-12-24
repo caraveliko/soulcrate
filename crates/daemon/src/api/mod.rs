@@ -284,10 +284,7 @@ pub fn build_router(state: DaemonState) -> Router {
             post(soulseek_refresh_room_directory),
         )
         .route("/api/converter/run", post(run_conversion))
-        .route(
-            "/api/settings",
-            get(get_ui_settings).put(save_ui_settings),
-        )
+        .route("/api/settings", get(get_ui_settings).put(save_ui_settings))
         .route("/api/settings/policies", get(get_tag_file_policies))
         .route("/ws/events", get(ws_events))
         .layer(CorsLayer::permissive())
