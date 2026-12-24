@@ -3,10 +3,10 @@ use soulcrate_core::{
     AlbumPage, AlbumQuery, AlbumWithTracks, ArtistPage, ArtistQuery, AutoTagApplyReport,
     AutoTagApplyRequest, AutoTagPreviewRequest, AutoTagPreviewResponse, BackupPruneReport,
     CoreError, LibraryDashboard, LibraryFacets, LibraryHealthReport, LibraryRepository,
-    LibraryRoot, LibrarySafetyState, MutationPlanCreated, MutationPlanSummary, MutationUndoReport,
-    ReorganizeApplyReport, ReorganizePreview, ReorganizeRequest, ReorganizeUndoReport,
-    ReviewQueueItem, SearchHit, SetLibraryWriteModeRequest, TrackPage, TrackQuery,
-    normalize_library_root,
+    LibraryRoot, LibrarySafetyState, MutationPlanCreated, MutationPlanDetail, MutationPlanFilter,
+    MutationPlanPage, MutationUndoReport, ReorganizeApplyReport, ReorganizePreview,
+    ReorganizeRequest, ReorganizeUndoReport, ReviewQueueItem, SearchHit,
+    SetLibraryWriteModeRequest, TrackPage, TrackQuery, normalize_library_root,
 };
 use std::path::PathBuf;
 use tauri::State;
@@ -193,10 +193,23 @@ pub(crate) async fn prune_backup_copies(
 #[tauri::command]
 pub(crate) async fn list_mutation_plans(
     state: State<'_, UiState>,
-) -> Result<Vec<MutationPlanSummary>, String> {
+    filter: MutationPlanFilter,
+) -> Result<MutationPlanPage, String> {
     state
         .mutations
-        .list_plans(100)
+        .list_plans_page(&filter)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn get_mutation_plan_detail(
+    state: State<'_, UiState>,
+    plan_id: Uuid,
+) -> Result<MutationPlanDetail, String> {
+    state
+        .mutations
+        .plan_detail(plan_id)
         .await
         .map_err(|e| e.to_string())
 }

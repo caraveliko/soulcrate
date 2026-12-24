@@ -245,6 +245,7 @@ pub fn run() {
             commands::library::set_backup_retention,
             commands::library::prune_backup_copies,
             commands::library::list_mutation_plans,
+            commands::library::get_mutation_plan_detail,
             commands::library::undo_mutation_plan,
             commands::playlists::list_playlists,
             commands::playlists::create_playlist,
