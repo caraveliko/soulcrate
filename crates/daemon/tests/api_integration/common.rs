@@ -2,7 +2,7 @@ use soulcrate_core::{AudioPlayer, DiscogsClient, EventBus, LibraryRepository, Me
 use soulcrate_daemon::{DaemonState, DownloadPipelineService};
 use soulcrate_db::SqliteDb;
 use soulcrate_library::{
-    CoverCache, LibraryReorganizer, LibraryScanner, LoftyMetadataStore, MutationManager,
+    CoverCache, LibraryReorganizer, LibraryScanner, LoftyMetadataStore, MutationManager, TagAudit,
     TagEditorService,
 };
 use soulcrate_player::NativeAudioPlayer;
@@ -32,6 +32,13 @@ pub(crate) fn make_test_state_with_discogs(
     ));
     let reorganizer = Arc::new(LibraryReorganizer::new(repo, mutations.clone()));
     let tag_editor = Arc::new(TagEditorService::new(metadata.clone(), mutations.clone()));
+    let audit_repo: Arc<dyn soulcrate_core::AuditRepository> = Arc::new(db.clone());
+    let audit = Arc::new(TagAudit::new(
+        audit_repo,
+        tag_editor.clone(),
+        metadata.clone(),
+        Arc::new(bus.clone()),
+    ));
     let discogs: Arc<dyn DiscogsClient> = Arc::new(
         DiscogsHttpClient::new(
             DiscogsConfig {
@@ -74,6 +81,7 @@ pub(crate) fn make_test_state_with_discogs(
         pipeline,
         cover_cache,
         mutations,
+        audit,
         bus,
     }
 }

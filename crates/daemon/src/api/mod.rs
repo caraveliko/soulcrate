@@ -10,7 +10,7 @@ use crate::download_pipeline::DownloadPipelineService;
 use soulcrate_core::{AudioPlayer, CoreError, DiscogsClient, EventBus};
 use soulcrate_db::SqliteDb;
 use soulcrate_library::{
-    CoverCache, LibraryReorganizer, LibraryScanner, MutationManager, TagEditorService,
+    CoverCache, LibraryReorganizer, LibraryScanner, MutationManager, TagAudit, TagEditorService,
 };
 use soulcrate_soulseek::NativeSoulseekClient;
 use soulcrate_tagger::AutoTagger;
@@ -89,6 +89,10 @@ pub struct DaemonState {
     pub pipeline: Arc<DownloadPipelineService>,
     pub cover_cache: Arc<CoverCache>,
     pub mutations: Arc<MutationManager>,
+    /// Auditoría de salud de tags (spec 2026-12-23). El handler de undo la usa
+    /// para reconciliar incidencias tras deshacer un plan `tag_health`
+    /// (lote N3); se construye igual que `UiState.audit` en la app desktop.
+    pub audit: Arc<TagAudit>,
     pub bus: EventBus,
 }
 

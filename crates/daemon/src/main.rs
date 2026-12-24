@@ -5,7 +5,7 @@ use soulcrate_daemon::{
 };
 use soulcrate_db::SqliteDb;
 use soulcrate_library::{
-    CoverCache, LibraryReorganizer, LibraryScanner, LoftyMetadataStore, MutationManager,
+    CoverCache, LibraryReorganizer, LibraryScanner, LoftyMetadataStore, MutationManager, TagAudit,
     TagEditorService, restore_player_queue, spawn_play_tracker,
 };
 use soulcrate_player::NativeAudioPlayer;
@@ -46,6 +46,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let reorganizer = Arc::new(LibraryReorganizer::new(repo, mutations.clone()));
     let tag_editor = Arc::new(TagEditorService::new(metadata.clone(), mutations.clone()));
+    let audit_repo: Arc<dyn soulcrate_core::AuditRepository> = Arc::new(db.clone());
+    let audit = Arc::new(TagAudit::new(
+        audit_repo,
+        tag_editor.clone(),
+        metadata.clone(),
+        Arc::new(bus.clone()),
+    ));
     let discogs: Arc<dyn DiscogsClient> = Arc::new(DiscogsHttpClient::new(
         DiscogsConfig {
             token: std::env::var("DISCOGS_TOKEN").ok(),
@@ -89,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pipeline,
         cover_cache,
         mutations,
+        audit,
         bus,
     };
 

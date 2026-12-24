@@ -249,11 +249,23 @@ pub(crate) async fn undo_mutation_plan(
             errors: report.errors,
         });
     }
-    state
+    let report = state
         .mutations
         .undo_plan(plan_id, Some(state.scanner.as_ref()))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // Coherencia undo↔incidencias (lote N3): mismo criterio que el handler
+    // HTTP del daemon (crates/daemon/src/api/library.rs): undo exitoso =
+    // `report.errors.is_empty()` (crates/library/src/mutations/plan.rs); el
+    // audit instantáneo reabre por huella las incidencias que el defecto
+    // restaurado vuelve a crear. Best-effort: si falla, solo se loguea.
+    if plan.kind == "tag_health"
+        && report.errors.is_empty()
+        && let Err(e) = state.audit.run_instant().await
+    {
+        tracing::warn!(%plan_id, error = %e, "audit instantáneo tras undo de tag_health falló");
+    }
+    Ok(report)
 }
 
 #[tauri::command]

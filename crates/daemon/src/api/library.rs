@@ -183,12 +183,26 @@ pub(super) async fn undo_mutation_plan(
             errors: report.errors,
         }));
     }
-    Ok(Json(
-        state
-            .mutations
-            .undo_plan(id, Some(state.scanner.as_ref()))
-            .await?,
-    ))
+    let report = state
+        .mutations
+        .undo_plan(id, Some(state.scanner.as_ref()))
+        .await?;
+    // Coherencia undo↔incidencias (lote N3): deshacer una corrección de salud
+    // de tags restaura el fichero defectuoso, y el audit instantáneo reabre
+    // por huella las incidencias que el defecto vuelve a crear
+    // (`upsert_issue`, crates/db/src/repository/audit_repo.rs: ON CONFLICT
+    // reabre las `resolved`). Criterio de undo exitoso: el mismo que usa
+    // `MutationManager::undo_plan` para marcar el plan como «undone»
+    // (crates/library/src/mutations/plan.rs, `report.errors.is_empty()`).
+    // Best-effort: el fichero ya está restaurado; si el audit falla solo se
+    // loguea y el undo NO falla. El run queda en la bitácora (auditable).
+    if plan.kind == "tag_health"
+        && report.errors.is_empty()
+        && let Err(e) = state.audit.run_instant().await
+    {
+        tracing::warn!(plan_id = %id, error = %e, "audit instantáneo tras undo de tag_health falló");
+    }
+    Ok(Json(report))
 }
 
 pub(super) async fn reorganize_preview(
