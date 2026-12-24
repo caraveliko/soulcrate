@@ -34,13 +34,19 @@
   let {
     libraryRoots,
     refreshSignal,
-  }: { libraryRoots: LibraryRoot[]; refreshSignal?: unknown } = $props();
+    onOpenPlan = (_planId: string) => {},
+  }: {
+    libraryRoots: LibraryRoot[];
+    refreshSignal?: unknown;
+    onOpenPlan?: (planId: string) => void;
+  } = $props();
 
   let issues = $state<TagIssue[]>([]);
   let loading = $state(false);
   let error = $state("");
   let message = $state("");
   let lastRun = $state<AuditRun | null>(null);
+  let lastAppliedPlanId = $state("");
 
   let severityFilter = $state<AuditSeverity | "">("");
   let statusFilter = $state<IssueStatus | "">("open");
@@ -92,6 +98,7 @@
     busy = true;
     error = "";
     message = "";
+    lastAppliedPlanId = "";
     try {
       lastRun = await runInstantAudit();
       message = `Análisis instantáneo: ${lastRun.issues_found} incidencias nuevas.`;
@@ -108,6 +115,7 @@
     deepProgress = null;
     error = "";
     message = "";
+    lastAppliedPlanId = "";
     try {
       lastRun = await runDeepAudit(deepRoot === "" ? undefined : deepRoot);
       message = `Análisis profundo: ${lastRun.files_read} ficheros leídos, ${lastRun.issues_found} incidencias nuevas.`;
@@ -160,7 +168,7 @@
     if (proposalId === null || preview === null) return;
     const ok = await confirmDialog({
       title: "Aplicar correcciones de tags",
-      message: `Se escribirán etiquetas en ${preview.file_count} fichero(s). Cada fichero se respalda antes de escribir y la operación queda en el historial de planes (deshacer disponible en Seguridad).`,
+      message: `Se escribirán etiquetas en ${preview.file_count} fichero(s). Cada fichero se respalda antes de escribir y la operación queda en el historial de planes (deshacer disponible en la Bitácora).`,
       confirmLabel: "Aplicar con respaldo",
       danger: true,
     });
@@ -169,9 +177,10 @@
     error = "";
     try {
       const report = await applyTagFix(proposalId);
+      lastAppliedPlanId = report.plan_id;
       message =
         report.errors.length === 0
-          ? `${report.updated_files} fichero(s) corregidos y reindexados.`
+          ? `${report.updated_files} archivo(s) actualizados. Respaldos creados; puedes deshacer desde la Bitácora.`
           : `${report.updated_files} corregidos, ${report.errors.length} errores: ${report.errors.join("; ")}`;
       preview = null;
       proposalId = null;
@@ -288,6 +297,11 @@
 
   {#if error}<p class="error">{error}</p>{/if}
   {#if message}<p class="ok">{message}</p>{/if}
+  {#if lastAppliedPlanId}
+    <button type="button" class="link" onclick={() => onOpenPlan(lastAppliedPlanId)}>
+      Ver en bitácora →
+    </button>
+  {/if}
   {#if !writeEnabled}
     <p class="hint">
       Ninguna raíz tiene permiso de escritura: puedes analizar y previsualizar, pero no aplicar.
