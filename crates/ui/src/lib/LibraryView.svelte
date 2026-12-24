@@ -1027,7 +1027,7 @@
       <div class="empty-state">
         <span class="empty-icon"><Icon name="library" size={22} /></span>
         <h3>Tu biblioteca está vacía</h3>
-        <p>Pulsa <strong>Escanear NAS</strong> arriba para indexar tu colección de música.</p>
+        <p>Pulsa <strong>Escanear</strong> arriba para indexar tu colección de música.</p>
       </div>
     {:else}
       <div class="album-grid" data-density={wallDensity}>
