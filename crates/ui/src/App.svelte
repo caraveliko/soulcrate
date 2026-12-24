@@ -4,12 +4,14 @@
     getLibrarySafety,
     getPlayerSnapshot,
     getTrackCoverUrl,
+    listLibraryRoots,
     listPendingReviews,
     listPlaylists,
     sendPlayerCommand,
     setLibraryWriteMode,
     subscribeEvents,
   } from "./lib/api";
+  import BitacoraView from "./lib/BitacoraView.svelte";
   import ConfirmHost from "./lib/ConfirmHost.svelte";
   import { confirmDialog } from "./lib/confirm";
   import ConverterView from "./lib/ConverterView.svelte";
@@ -34,6 +36,7 @@
     | "soulseek"
     | "converter"
     | "health"
+    | "bitacora"
     | "settings";
   type LibraryViewMode = "albums" | "grouped" | "artists" | "tracks" | "genres";
 
@@ -72,6 +75,7 @@
         soulseek: "Soulseek P2P",
         converter: "Conversor",
         health: "Salud",
+        bitacora: "Bitácora",
         settings: "Opciones",
       };
       document.title = `SoulCrate — ${names[activeTab]}`;
@@ -188,6 +192,11 @@
     replay_gain_mode: "off",
   });
   let safety = $state<LibrarySafetyState | null>(null);
+  let openRoots = $state(0);
+  let bitacoraHighlight = $state("");
+  let busy = $state(false);
+
+  const armed = $derived(safety?.write_mode === "approval_required");
 
   async function refreshSnapshot() {
     snapshot = await getPlayerSnapshot();
@@ -201,6 +210,8 @@
   async function refreshSafety() {
     try {
       safety = await getLibrarySafety();
+      const roots = await listLibraryRoots();
+      openRoots = roots.filter((r) => r.write_enabled).length;
     } catch {
       // Safety state is optional for navigation.
     }
@@ -217,12 +228,18 @@
         details: [
           "Solo se podrá escribir dentro de las raíces con permiso de escritura activado en Salud → Seguridad.",
           "Puedes volver a bloquear la escritura en cualquier momento.",
+          `Raíces con permiso de escritura abierto ahora: ${openRoots}.`,
         ],
         confirmLabel: "Desbloquear",
       });
       if (!confirmed) return;
     }
-    safety = await setLibraryWriteMode(next);
+    busy = true;
+    try {
+      safety = await setLibraryWriteMode(next);
+    } finally {
+      busy = false;
+    }
   }
 
   async function refreshReviewCount() {
@@ -271,6 +288,32 @@
         <h1>SoulCrate</h1>
         <span class="ver">Studio &amp; Tag Engine</span>
       </div>
+    </div>
+
+    <div class="safety-key-wrap">
+      <button
+        type="button"
+        class="safety-lock"
+        class:armed={armed}
+        class:busy={busy}
+        disabled={busy || !safety}
+        title={armed ? "Bloquear la escritura (inmediato)" : "Permitir escritura con aprobación"}
+        aria-label={armed ? "Escritura armada: bloquear" : "Escritura bloqueada: armar con confirmación"}
+        onclick={() => void toggleWriteMode()}
+      >
+        <span class="safety-lock-icon"><Icon name={armed ? "unlock" : "lock"} size={14} /></span>
+        <span class="safety-lock-copy">
+          <span class="safety-lock-label">{armed ? "Escritura activa" : "Solo lectura"}</span>
+          <span class="safety-lock-hint">
+            {armed ? `${openRoots} raíz(es) abierta(s)` : "Toca para armar con confirmación"}
+          </span>
+        </span>
+      </button>
+      {#if armed && openRoots === 0}
+        <button type="button" class="safety-key-link" onclick={() => (activeTab = "health")}>
+          Ninguna raíz abierta: revisar permisos en Salud
+        </button>
+      {/if}
     </div>
 
     <nav class="sidebar-nav" aria-label="Navegación principal">
@@ -398,6 +441,16 @@
           <Icon name="shield" size={15} />
           <span>Salud</span>
         </button>
+        <button
+          class:active={activeTab === "bitacora"}
+          onclick={() => {
+            bitacoraHighlight = "";
+            activeTab = "bitacora";
+          }}
+        >
+          <Icon name="book" size={15} />
+          <span>Bitácora</span>
+        </button>
         {/if}
       {/if}
       {/if}
@@ -413,23 +466,6 @@
     </nav>
 
     <div class="sidebar-bottom">
-      <button
-        type="button"
-        class="safety-lock"
-        class:unlocked={safety?.write_mode === "approval_required"}
-        disabled={!safety}
-        title={safety?.write_mode === "approval_required"
-          ? "Escritura desbloqueada (exige confirmación y backup). Pulsa para bloquear."
-          : "Biblioteca en solo lectura. Pulsa para desbloquear escritura."}
-        onclick={() => void toggleWriteMode()}
-      >
-        <Icon name="shield" size={13} />
-        <span>
-          {safety?.write_mode === "approval_required" ? "Escritura activa" : "Solo lectura"}
-        </span>
-        <span class="lock-dot" aria-hidden="true"></span>
-      </button>
-
       {#if snapshot.current_track && layoutPrefs.showNowPlayingArtInSidebar}
         <div class="now-playing-art" title={`${snapshot.current_track.title} — ${snapshot.current_track.artist}`}>
           {#if !nowPlayingCoverBroken}
@@ -465,7 +501,17 @@
     {:else if activeTab === "soulseek"}
       <SoulseekView />
     {:else if activeTab === "health"}
-      <HealthView />
+      <HealthView
+        onOpenPlan={(id) => {
+          bitacoraHighlight = id;
+          activeTab = "bitacora";
+        }}
+      />
+    {:else if activeTab === "bitacora"}
+      <BitacoraView
+        highlightPlanId={bitacoraHighlight}
+        onNavigateSafety={() => (activeTab = "health")}
+      />
     {:else if activeTab === "settings"}
       <SettingsView />
     {:else}
@@ -755,9 +801,9 @@
     font-size: 0.72rem;
     font-weight: 500;
     transition:
-      background 0.15s ease,
-      border-color 0.15s ease,
-      color 0.15s ease;
+      background 0.2s ease,
+      border-color 0.2s ease,
+      color 0.2s ease;
   }
 
   .safety-lock:hover:not(:disabled) {
@@ -766,24 +812,58 @@
     color: var(--text-primary);
   }
 
-  .safety-lock.unlocked {
-    border-color: rgba(217, 139, 122, 0.48);
-    background: rgba(217, 139, 122, 0.1);
-    color: #f0b8a8;
+  .safety-lock.armed {
+    border-color: rgba(201, 160, 106, 0.55);
+    background: var(--accent-soft);
+    color: var(--accent-hover);
   }
 
-  .lock-dot {
-    margin-left: auto;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent);
-    opacity: 0.85;
+  .safety-lock.busy {
+    opacity: 0.6;
   }
 
-  .safety-lock.unlocked .lock-dot {
-    background: #d98b7a;
-    box-shadow: 0 0 0 3px rgba(217, 139, 122, 0.18);
+  .safety-key-wrap {
+    padding: 0.6rem 0.4rem;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
+  .safety-key-link {
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--warn);
+    font-size: 0.72rem;
+    text-align: left;
+    cursor: pointer;
+    text-decoration: underline;
+  }
+
+  .safety-lock-icon {
+    display: inline-flex;
+    color: inherit;
+  }
+
+  .safety-lock-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    min-width: 0;
+    text-align: left;
+  }
+
+  .safety-lock-label {
+    font-weight: 600;
+  }
+
+  .safety-lock-hint {
+    font-size: 0.64rem;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .now-playing-art {
