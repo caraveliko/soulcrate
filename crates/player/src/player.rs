@@ -73,12 +73,17 @@ impl NativeAudioPlayer {
         let snap_clone = Arc::clone(&snapshot);
         let os_tx = tx.clone();
 
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name("soulcrate-audio".to_string())
             .spawn(move || {
                 audio_worker_loop(&rx, &snap_clone, &bus, &os_tx, headless);
-            })
-            .ok();
+            }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to spawn audio worker thread");
+                None
+            }
+        };
 
         Self {
             tx,
@@ -198,7 +203,7 @@ fn audio_worker_loop(
 
     let os_sender = os_tx.clone();
     let mut media_controls = if headless {
-        OsMediaControls::new_best_effort(|_| {})
+        OsMediaControls::disabled()
     } else {
         OsMediaControls::new_best_effort(move |ev| match ev {
             MediaControlEvent::Play => {
@@ -582,6 +587,33 @@ mod tests {
         assert!(
             !flush_requested.load(Ordering::Relaxed),
             "the callback must consume the flush request"
+        );
+    }
+
+    /// Regression for the environment-dependent CI failure: `new_headless`
+    /// used to build souvlaki media controls (dbus connection) even in
+    /// headless mode, which could block the worker thread on runners without
+    /// a session bus. Commands piled up in the unbounded channel — so
+    /// `set_volume` "succeeded" — but the shared snapshot never updated.
+    /// Headless mode must not touch dbus and volume changes must converge
+    /// without an audio device.
+    #[tokio::test]
+    async fn headless_set_volume_converges_without_audio_or_dbus() {
+        let player = NativeAudioPlayer::new_headless(EventBus::new(32));
+        if let Err(e) = player.set_volume(0.5).await {
+            panic!("set_volume failed: {e}");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut snap = player.snapshot();
+        while (snap.volume - 0.5).abs() >= 1e-4 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            snap = player.snapshot();
+        }
+        assert!(
+            (snap.volume - 0.5).abs() < 1e-4,
+            "headless set_volume(0.5) never reached the snapshot within 2 s (volume = {})",
+            snap.volume
         );
     }
 }

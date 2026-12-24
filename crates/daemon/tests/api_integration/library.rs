@@ -148,9 +148,12 @@ async fn test_http_api_health_search_player_and_reviews() {
         .await
         .unwrap();
     assert!(cmd_resp.status().is_success());
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let snap: PlayerSnapshot = client
+    // Bounded poll: the player worker applies set_volume asynchronously, so
+    // query /api/player/status for up to ~2 s instead of a fixed 50 ms sleep
+    // (fragile on slow runners). The strict assertion below is unchanged.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut snap: PlayerSnapshot = client
         .get(format!("{base}/api/player/status"))
         .send()
         .await
@@ -158,7 +161,22 @@ async fn test_http_api_health_search_player_and_reviews() {
         .json()
         .await
         .unwrap();
-    assert!((snap.volume - 0.5).abs() < 1e-4);
+    while (snap.volume - 0.5).abs() >= 1e-4 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        snap = client
+            .get(format!("{base}/api/player/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    }
+    assert!(
+        (snap.volume - 0.5).abs() < 1e-4,
+        "set_volume(0.5) never reached the player snapshot within 2 s (volume = {})",
+        snap.volume
+    );
 
     let reviews: Vec<ReviewQueueItem> = client
         .get(format!("{base}/api/reviews"))

@@ -36,6 +36,16 @@ impl OsMediaControls {
         Self { controls }
     }
 
+    /// Disabled media controls: never touches souvlaki/dbus.
+    ///
+    /// For headless/daemon/test mode, where OS media-key integration is not
+    /// wanted and a session bus may not even exist (connecting to dbus can
+    /// block or fail on CI runners without `DBUS_SESSION_BUS_ADDRESS`).
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self { controls: None }
+    }
+
     pub fn update_metadata(&mut self, track: Option<&PlayableTrack>) {
         let Some(mc) = self.controls.as_mut() else {
             return;
